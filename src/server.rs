@@ -113,7 +113,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let app = application(state.clone(), host);
     let (stopped, signal) = tokio::sync::oneshot::channel();
     let serving = axum::serve(listener, app).with_graceful_shutdown(async move {
-        shutdown(state).await;
+        shutdown(state, files, cli.port).await;
         let _ = stopped.send(());
     });
     finish_server(
@@ -321,9 +321,10 @@ async fn repository_redirect(
     Ok(Redirect::permanent(&format!("/r/{id}/{query}")))
 }
 
-async fn shutdown(state: ServerState) {
+async fn shutdown(state: ServerState, files: daemon::ServerFiles, port: u16) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let interrupt = tokio::signal::ctrl_c();
+    let mut metadata_error: Option<String> = None;
     tokio::pin!(interrupt);
     loop {
         tokio::select! {
@@ -337,6 +338,18 @@ async fn shutdown(state: ServerState) {
                     sessions.stopping = true;
                 }
                 return;
+            }
+        }
+        // Temporary-directory cleanup can remove the token while this server keeps serving.
+        // Keep it published so a CLI started afterwards can still authenticate.
+        match daemon::ensure_metadata(&files, port, &state.token) {
+            Ok(()) => metadata_error = None,
+            Err(error) => {
+                let message = error.to_string();
+                if metadata_error.as_deref() != Some(&message) {
+                    eprintln!("gitto: could not republish the runtime metadata: {message}");
+                    metadata_error = Some(message);
+                }
             }
         }
         // Commit shutdown under the same lock used by registrations and heartbeats.

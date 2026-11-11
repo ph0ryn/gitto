@@ -156,17 +156,13 @@ async fn startup_lock(files: &ServerFiles) -> io::Result<CacheLock> {
     .await?
 }
 
-/// Call only after holding the process lock and binding the requested port.
-pub fn server_token(files: &ServerFiles, port: u16) -> Result<String> {
-    let mut bytes = [0_u8; 32];
-    getrandom::fill(&mut bytes)?;
-    let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+fn write_metadata(files: &ServerFiles, port: u16, token: &str) -> Result<()> {
     let metadata = RuntimeMetadata {
         protocol: PROTOCOL,
         version: env!("CARGO_PKG_VERSION").to_owned(),
         port,
         pid: std::process::id(),
-        token: token.clone(),
+        token: token.to_owned(),
     };
     let temporary = files.directory.join("runtime.json.tmp");
     let mut file = private_file(&temporary, false)?;
@@ -174,7 +170,37 @@ pub fn server_token(files: &ServerFiles, port: u16) -> Result<String> {
     serde_json::to_writer(&mut file, &metadata)?;
     file.sync_all()?;
     fs::rename(temporary, &files.metadata)?;
+    Ok(())
+}
+
+/// Call only after holding the process lock and binding the requested port.
+pub fn server_token(files: &ServerFiles, port: u16) -> Result<String> {
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes)?;
+    let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    write_metadata(files, port, &token)?;
     Ok(token)
+}
+
+/// Republish the private token when temporary-directory cleanup removed or corrupted it.
+/// The running server is the only process that knows the token, so a CLI started afterwards
+/// would otherwise wait for metadata that can never appear again.
+pub fn ensure_metadata(files: &ServerFiles, port: u16, token: &str) -> Result<()> {
+    let current = match fs::read(&files.metadata) {
+        Ok(bytes) => serde_json::from_slice::<RuntimeMetadata>(&bytes).ok(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if current.is_some_and(|metadata| {
+        metadata.protocol == PROTOCOL
+            && metadata.version == env!("CARGO_PKG_VERSION")
+            && metadata.port == port
+            && metadata.pid == std::process::id()
+            && metadata.token == token
+    }) {
+        return Ok(());
+    }
+    write_metadata(files, port, token)
 }
 
 struct ControlClient {
@@ -667,6 +693,42 @@ mod tests {
         }
         drop(guard);
         assert!(cache_lock(&cache.0).unwrap().is_some());
+    }
+
+    #[test]
+    fn runtime_metadata_is_republished_only_when_missing_or_stale() {
+        let cache = TestCache::new();
+        let token = server_token(&cache.0, 47319).unwrap();
+        let read = || -> RuntimeMetadata {
+            serde_json::from_slice(&fs::read(&cache.0.metadata).unwrap()).unwrap()
+        };
+
+        // Matching metadata is left in place instead of being rewritten every tick.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let inode = fs::metadata(&cache.0.metadata).unwrap().ino();
+            ensure_metadata(&cache.0, 47319, &token).unwrap();
+            assert_eq!(fs::metadata(&cache.0.metadata).unwrap().ino(), inode);
+        }
+        #[cfg(not(unix))]
+        ensure_metadata(&cache.0, 47319, &token).unwrap();
+
+        // Temporary-directory cleanup that removes the token is repaired with the same token.
+        fs::remove_file(&cache.0.metadata).unwrap();
+        ensure_metadata(&cache.0, 47319, &token).unwrap();
+        assert_eq!(read().token, token);
+        assert_eq!(read().pid, std::process::id());
+
+        // A corrupted copy is replaced instead of failing.
+        fs::write(&cache.0.metadata, b"not json").unwrap();
+        ensure_metadata(&cache.0, 47319, &token).unwrap();
+        assert_eq!(read().token, token);
+
+        // Metadata published by another startup is replaced with the running token.
+        assert_ne!(server_token(&cache.0, 47319).unwrap(), token);
+        ensure_metadata(&cache.0, 47319, &token).unwrap();
+        assert_eq!(read().token, token);
     }
 
     #[tokio::test]
