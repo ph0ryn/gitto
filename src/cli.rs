@@ -1,6 +1,23 @@
 use clap::Parser;
 use std::path::PathBuf;
 
+/// Which shared server `--kill` stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KillTarget {
+    All,
+    Port(u16),
+}
+
+fn parse_kill_target(value: &str) -> Result<KillTarget, String> {
+    if value == "all" {
+        return Ok(KillTarget::All);
+    }
+    match value.parse::<u16>() {
+        Ok(port) if port > 0 => Ok(KillTarget::Port(port)),
+        _ => Err("expected 'all' or a port between 1 and 65535".to_owned()),
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(version, about = "Browse a local Git repository in your browser")]
 pub struct Cli {
@@ -16,6 +33,16 @@ pub struct Cli {
     /// List registered repositories without starting the server
     #[arg(long, visible_alias = "ls", conflicts_with_all = ["path", "no_open", "server"])]
     pub list: bool,
+    /// Stop the shared server and exit (omit PORT to stop every port)
+    #[arg(
+        long,
+        value_name = "PORT",
+        num_args = 0..=1,
+        default_missing_value = "all",
+        value_parser = parse_kill_target,
+        conflicts_with_all = ["path", "no_open", "server", "list", "port"]
+    )]
+    pub kill: Option<KillTarget>,
     /// Run the internal shared server in the foreground
     #[arg(long, hide = true, conflicts_with_all = ["path", "no_open"])]
     pub server: bool,
@@ -35,8 +62,53 @@ mod tests {
         assert_eq!(cli.port, 47319);
         assert!(!cli.no_open);
         assert!(!cli.list);
+        assert_eq!(cli.kill, None);
         assert!(!cli.server);
         assert!(!cli.licenses);
+    }
+
+    #[test]
+    fn kill_stops_every_port_by_default_or_one_explicit_port() {
+        let all = Cli::try_parse_from(["gitto", "--kill"]).unwrap();
+        assert_eq!(all.kill, Some(KillTarget::All));
+        assert_eq!(
+            Cli::try_parse_from(["gitto", "--kill", "47320"])
+                .unwrap()
+                .kill,
+            Some(KillTarget::Port(47320))
+        );
+        assert_eq!(
+            Cli::try_parse_from(["gitto", "--kill", "all"])
+                .unwrap()
+                .kill,
+            Some(KillTarget::All)
+        );
+        for value in ["0", "65536", "-1", "server"] {
+            assert!(Cli::try_parse_from(["gitto", "--kill", value]).is_err());
+        }
+    }
+
+    #[test]
+    fn kill_cannot_be_combined_with_other_modes_or_a_fixed_port() {
+        for args in [
+            vec!["gitto", ".", "--kill"],
+            vec!["gitto", "--kill", "--no-open"],
+            vec!["gitto", "--kill", "--list"],
+            vec!["gitto", "--kill", "--server"],
+            vec!["gitto", "--kill", "--port", "5000"],
+            vec!["gitto", "--kill", "47320", "--port", "47319"],
+        ] {
+            assert!(
+                Cli::try_parse_from(args.clone()).is_err(),
+                "accepted: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_lists_the_kill_option() {
+        let help = Cli::try_parse_from(["gitto", "--help"]).unwrap_err();
+        assert!(help.to_string().contains("--kill"));
     }
 
     #[test]

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{net::TcpStream, time};
 
 use crate::{
-    cli::Cli,
+    cli::{Cli, KillTarget},
     registry::{Registration, RegistrationStatus, Registry},
 };
 
@@ -33,7 +33,7 @@ pub struct ServerFiles {
 }
 
 impl ServerFiles {
-    fn in_directory(directory: PathBuf) -> Self {
+    pub(crate) fn in_directory(directory: PathBuf) -> Self {
         Self {
             registry: directory.join("registry.json"),
             metadata: directory.join("runtime.json"),
@@ -63,7 +63,7 @@ struct Health {
     version: String,
 }
 
-fn cache_directory(port: u16, temporary: PathBuf) -> io::Result<PathBuf> {
+fn cache_namespace(temporary: &Path) -> io::Result<PathBuf> {
     if !temporary.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -76,17 +76,52 @@ fn cache_directory(port: u16, temporary: PathBuf) -> io::Result<PathBuf> {
     let namespace = format!("gitto-{}", unsafe { libc::geteuid() });
     #[cfg(not(unix))]
     let namespace = "gitto";
-    Ok(temporary.join(namespace).join(port.to_string()))
+    Ok(temporary.join(namespace))
+}
+
+fn cache_directory(port: u16, temporary: PathBuf) -> io::Result<PathBuf> {
+    Ok(cache_namespace(&temporary)?.join(port.to_string()))
 }
 
 pub fn server_files(port: u16) -> io::Result<ServerFiles> {
-    let directory = cache_directory(port, std::env::temp_dir())?;
+    server_files_in(std::env::temp_dir(), port)
+}
+
+fn server_files_in(temporary: PathBuf, port: u16) -> io::Result<ServerFiles> {
+    let directory = cache_directory(port, temporary)?;
     let namespace = directory.parent().expect("cache includes a port directory");
     fs::create_dir_all(namespace)?;
     private_directory(namespace)?;
     fs::create_dir_all(&directory)?;
     private_directory(&directory)?;
     Ok(ServerFiles::in_directory(directory))
+}
+
+/// Fixed ports that have a private cache directory, sorted. Entries that are not ports
+/// cannot belong to a server and are ignored; a missing namespace means gitto never ran.
+fn cached_ports(temporary: &Path) -> io::Result<Vec<u16>> {
+    let namespace = cache_namespace(temporary)?;
+    let entries = match fs::read_dir(&namespace) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut ports = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Some(port) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u16>().ok())
+        else {
+            continue;
+        };
+        if port != 0 {
+            ports.push(port);
+        }
+    }
+    ports.sort_unstable();
+    Ok(ports)
 }
 
 fn private_directory(path: &Path) -> io::Result<()> {
@@ -546,6 +581,70 @@ async fn register(files: &ServerFiles, port: u16, path: PathBuf) -> Result<Regis
     unreachable!("the final registration attempt always returns")
 }
 
+/// Resolve the server that owns a port without starting one. While another process still
+/// holds the private process lock, keep polling so a server that is mid-startup is not missed.
+async fn connect(files: &ServerFiles, port: u16) -> Result<Option<ControlClient>> {
+    time::timeout(STARTUP_TIMEOUT, async {
+        loop {
+            if cache_lock(files)?.is_some() {
+                return Ok(None);
+            }
+            if let Some(client) = probe(files, port).await? {
+                return Ok(Some(client));
+            }
+            time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| -> Box<dyn Error> {
+        format!(
+            "Timed out waiting for the gitto server on port {port}. See {}",
+            files.log.display()
+        )
+        .into()
+    })?
+}
+
+async fn request_shutdown(client: &ControlClient) -> std::result::Result<(), ControlError> {
+    client
+        .request::<serde_json::Value>(Method::POST, "/_gitto/shutdown", Vec::new())
+        .await
+        .map(|_| ())
+}
+
+async fn stop_server(files: &ServerFiles, port: u16) -> Result<()> {
+    let Some(client) = connect(files, port).await? else {
+        return Err(format!("The gitto server is not running on port {port}").into());
+    };
+    if let Err(error) = request_shutdown(&client).await {
+        return Err(format!("Could not stop the gitto server on port {port}: {error}").into());
+    }
+    Ok(())
+}
+
+async fn stop_servers(temporary: PathBuf) -> Result<Vec<u16>> {
+    let mut stopped = Vec::new();
+    let mut failures = Vec::new();
+    for port in cached_ports(&temporary)? {
+        let files = server_files_in(temporary.clone(), port)?;
+        match connect(&files, port).await {
+            Ok(Some(client)) => match request_shutdown(&client).await {
+                Ok(()) => stopped.push(port),
+                Err(error) => failures.push(format!("port {port}: {error}")),
+            },
+            Ok(None) => {}
+            Err(error) => failures.push(format!("port {port}: {error}")),
+        }
+    }
+    if !failures.is_empty() {
+        return Err(failures.join("; ").into());
+    }
+    if stopped.is_empty() {
+        return Err("No gitto server is running".into());
+    }
+    Ok(stopped)
+}
+
 fn registration_url(port: u16, id: &str) -> String {
     format!("http://127.0.0.1:{port}/r/{id}/")
 }
@@ -576,6 +675,21 @@ fn write_registrations(
 }
 
 pub async fn run(cli: Cli) -> Result<()> {
+    if let Some(target) = cli.kill {
+        let stopped = match target {
+            KillTarget::Port(port) => {
+                let files = server_files(port)?;
+                stop_server(&files, port).await?;
+                vec![port]
+            }
+            KillTarget::All => stop_servers(std::env::temp_dir()).await?,
+        };
+        let mut output = io::stdout().lock();
+        for port in stopped {
+            writeln!(output, "gitto: stopped the server on port {port}")?;
+        }
+        return Ok(());
+    }
     let files = server_files(cli.port)?;
     let startup = startup_lock(&files).await?;
     if cli.list {
@@ -603,6 +717,44 @@ pub async fn run(cli: Cli) -> Result<()> {
 mod tests {
     use super::*;
     use axum::{Json, Router, extract::Request, routing::any};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    /// Serve the control endpoints a running gitto server exposes.
+    /// The caller must hold the process lock so `server_token` may publish metadata.
+    async fn spawn_fake_server(
+        listener: tokio::net::TcpListener,
+        files: &ServerFiles,
+    ) -> (u16, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+        let port = listener.local_addr().unwrap().port();
+        server_token(files, port).unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let observed = stopped.clone();
+        let app = Router::new()
+            .route(
+                "/_gitto/health",
+                any(|| async {
+                    Json(serde_json::json!({
+                        "protocol": 1,
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }))
+                }),
+            )
+            .route(
+                "/_gitto/shutdown",
+                any(move || {
+                    let observed = observed.clone();
+                    async move {
+                        observed.store(true, Ordering::SeqCst);
+                        Json(serde_json::json!({}))
+                    }
+                }),
+            );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (port, stopped, task)
+    }
 
     struct TestCache(ServerFiles);
 
@@ -912,6 +1064,91 @@ mod tests {
         );
         server.abort();
         let _ = server.await;
+    }
+
+    #[test]
+    fn cached_ports_lists_numeric_port_directories_in_order() {
+        let cache = TestCache::new();
+        assert!(cached_ports(&cache.0.directory).unwrap().is_empty());
+        let namespace = cache_directory(0, cache.0.directory.clone())
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        fs::create_dir_all(&namespace).unwrap();
+        for name in ["5000", "47319"] {
+            fs::create_dir(namespace.join(name)).unwrap();
+        }
+        fs::write(namespace.join("not-a-port"), b"ignored").unwrap();
+        assert_eq!(cached_ports(&cache.0.directory).unwrap(), vec![5000, 47319]);
+        assert_eq!(
+            cached_ports(Path::new("relative")).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[tokio::test]
+    async fn kill_request_stops_the_server_that_owns_the_port() {
+        let cache = TestCache::new();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let guard = cache_lock(&cache.0).unwrap().unwrap();
+        let (port, stopped, server) = spawn_fake_server(listener, &cache.0).await;
+        stop_server(&cache.0, port).await.unwrap();
+        assert!(stopped.load(Ordering::SeqCst));
+        server.abort();
+        let _ = server.await;
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn kill_without_a_running_server_is_an_error() {
+        let cache = TestCache::new();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let error = stop_server(&cache.0, port).await.unwrap_err().to_string();
+        assert!(error.contains("not running"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn kill_stops_every_cached_server_and_ignores_stale_ports() {
+        let cache = TestCache::new();
+        let root = cache.0.directory.clone();
+        // A cache directory left over from an earlier server has no owner.
+        let stale = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let stale_port = stale.local_addr().unwrap().port();
+        drop(stale);
+        server_files_in(root.clone(), stale_port).unwrap();
+
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let files = server_files_in(root.clone(), port).unwrap();
+        let guard = cache_lock(&files).unwrap().unwrap();
+        let (_, stopped, server) = spawn_fake_server(listener, &files).await;
+
+        assert_eq!(stop_servers(root.clone()).await.unwrap(), vec![port]);
+        assert!(stopped.load(Ordering::SeqCst));
+        server.abort();
+        let _ = server.await;
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn kill_reports_when_every_cached_port_is_offline() {
+        let cache = TestCache::new();
+        let error = stop_servers(cache.0.directory.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("No gitto server is running"), "{error}");
     }
 
     #[test]

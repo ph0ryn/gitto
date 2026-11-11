@@ -149,6 +149,7 @@ fn application(state: ServerState, host: String) -> Router {
     let control = Router::new()
         .route("/health", get(health))
         .route("/repos", get(registrations).post(register))
+        .route("/shutdown", post(shutdown_server))
         .fallback(|| async { Failure(StatusCode::NOT_FOUND, "Unknown control route".into()) })
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
     let repository_api = Router::new()
@@ -197,6 +198,21 @@ async fn registrations(
     State(state): State<ServerState>,
 ) -> Result<Json<Vec<Registration>>, Failure> {
     Ok(Json(state.sessions()?.registry.list(Instant::now())))
+}
+
+/// Commit an explicit stop. The response is sent before the graceful shutdown drains it,
+/// and repeated requests are harmless because the flag is already set.
+async fn shutdown_server(
+    State(state): State<ServerState>,
+) -> Result<Json<serde_json::Value>, Failure> {
+    let mut sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| Failure::internal("Repository registry lock failed"))?;
+    sessions.stopping = true;
+    drop(sessions);
+    state.changed.notify_one();
+    Ok(Json(serde_json::json!({})))
 }
 
 #[derive(Deserialize)]
@@ -360,7 +376,7 @@ async fn shutdown(state: ServerState, files: daemon::ServerFiles, port: u16) {
                 return;
             }
         };
-        if sessions.registry.should_shutdown(Instant::now()) {
+        if sessions.stopping || sessions.registry.should_shutdown(Instant::now()) {
             sessions.stopping = true;
             return;
         }
@@ -572,6 +588,64 @@ mod tests {
                 .status(),
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_is_authenticated_and_idempotent() {
+        let fixture = TestApp::new();
+        assert_eq!(
+            fixture
+                .request("POST", "/_gitto/shutdown", &[], "")
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for _ in 0..2 {
+            let response = fixture
+                .request(
+                    "POST",
+                    "/_gitto/shutdown",
+                    &[("Authorization", "Bearer test-secret")],
+                    "",
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert!(fixture.state.sessions.lock().unwrap().stopping);
+        assert_eq!(
+            fixture
+                .request(
+                    "GET",
+                    "/_gitto/health",
+                    &[("Authorization", "Bearer test-secret")],
+                    ""
+                )
+                .await
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_stop_ends_the_server_lifecycle() {
+        let fixture = TestApp::new();
+        let files = daemon::ServerFiles::in_directory(fixture.directory.join("cache"));
+        std::fs::create_dir(&files.directory).unwrap();
+        let response = fixture
+            .request(
+                "POST",
+                "/_gitto/shutdown",
+                &[("Authorization", "Bearer test-secret")],
+                "",
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(1),
+            shutdown(fixture.state.clone(), files, 47319),
+        )
+        .await;
+        assert!(stopped.is_ok(), "an explicit stop must end the server loop");
     }
 
     #[tokio::test]
