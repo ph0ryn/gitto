@@ -22,6 +22,50 @@ import type { ChangeSource, Commit, FileView, Repo, Status, StatusEntry } from "
 
 // Polling stays off in the static demo, where the snapshot never changes.
 const pollingEnabled = import.meta.env.MODE !== "demo";
+const COMMIT_ID = /^[0-9a-f]{7,40}$/i;
+
+function isCommitId(value: string | null | undefined): value is string {
+  return Boolean(value && COMMIT_ID.test(value));
+}
+
+/** Full and abbreviated ids refer to the same commit when one is the other's prefix. */
+function sameCommitId(left: string, right: string) {
+  const [shorter, longer] =
+    left.length <= right.length
+      ? [left.toLowerCase(), right.toLowerCase()]
+      : [right.toLowerCase(), left.toLowerCase()];
+  return shorter.length >= 7 && longer.startsWith(shorter);
+}
+
+/** Commit id from `/api/repo` when the API reports resolved ids instead of refs. */
+function resolveRepoCommit(repo: Repo, revision: string): string | null {
+  if (revision === "HEAD") {
+    const headBranch = repo.branches.find((branch) => branch.name === repo.head);
+    if (headBranch) return isCommitId(headBranch.revision) ? headBranch.revision : null;
+    return isCommitId(repo.head) ? repo.head : null;
+  }
+  if (isCommitId(revision)) return revision;
+  const branch = repo.branches.find(
+    (candidate) => candidate.revision === revision || candidate.name === revision,
+  );
+  return branch && isCommitId(branch.revision) ? branch.revision : null;
+}
+
+/**
+ * Commit id that the loaded history starts from. `/api/repo` only carries refs,
+ * so the tree response is the fallback while the tree shows the same revision.
+ */
+function resolveHistoryCommit(
+  repo: Repo,
+  historyRevision: string,
+  revision: string,
+  treeRevision: string,
+): string | null {
+  return (
+    resolveRepoCommit(repo, historyRevision) ??
+    (historyRevision === revision && isCommitId(treeRevision) ? treeRevision : null)
+  );
+}
 
 export function useWorkspace() {
   const [repo, setRepo] = useState<Repo | null>(null);
@@ -56,6 +100,7 @@ export function useWorkspace() {
     workspace: null,
     preview: null,
   });
+  const loadedHistory = useRef<{ revision: string; commit: string | null } | null>(null);
 
   const viewingHead = isHeadRevision(revision, repo);
   const search = useSearch({
@@ -165,6 +210,10 @@ export function useWorkspace() {
       setCommits(commitData.commits);
       setCommitTotal(commitData.total);
       setHasMore(commitData.hasMore);
+      loadedHistory.current = {
+        revision: location.revision,
+        commit: commitData.commits[0]?.id ?? null,
+      };
       setTree(treeData.entries);
       search.clearQuery();
       setStatus(statusData);
@@ -205,25 +254,46 @@ export function useWorkspace() {
         const repoData = await api<Repo>("/api/repo", signal);
         if (signal.aborted) return null;
         setRepo(repoData);
-        const [pages, treeData, statusData] = await Promise.all([
-          Promise.all(
-            Array.from({ length: historyPages }, (_, page) =>
-              api<{ commits: Commit[]; hasMore: boolean; total: number }>(
-                `/api/commits?revision=${encodeURIComponent(historyRevision)}&offset=${page * 50}&limit=50`,
-                signal,
-              ),
-            ),
-          ),
-          api<{ entries: TreeEntry[] }>(
+        const [treeData, statusData] = await Promise.all([
+          api<{ entries: TreeEntry[]; revision: string }>(
             `/api/tree?revision=${encodeURIComponent(revision)}&path=`,
             signal,
           ),
           loadStatus(signal),
         ]);
         if (signal.aborted) return null;
-        setCommits(pages.flatMap((page) => page.commits));
-        setCommitTotal(pages[0].total);
-        setHasMore(pages[pages.length - 1].hasMore);
+        const resolvedCommit = resolveHistoryCommit(
+          repoData,
+          historyRevision,
+          revision,
+          treeData.revision,
+        );
+        const loaded = loadedHistory.current;
+        const reuseHistory =
+          loaded !== null &&
+          loaded.revision === historyRevision &&
+          loaded.commit !== null &&
+          resolvedCommit !== null &&
+          sameCommitId(loaded.commit, resolvedCommit);
+        if (!reuseHistory) {
+          const pages = await Promise.all(
+            Array.from({ length: historyPages }, (_, page) =>
+              api<{ commits: Commit[]; hasMore: boolean; total: number }>(
+                `/api/commits?revision=${encodeURIComponent(historyRevision)}&offset=${page * 50}&limit=50`,
+                signal,
+              ),
+            ),
+          );
+          if (signal.aborted) return null;
+          const history = pages.flatMap((page) => page.commits);
+          setCommits(history);
+          setCommitTotal(pages[0].total);
+          setHasMore(pages[pages.length - 1].hasMore);
+          loadedHistory.current = {
+            revision: historyRevision,
+            commit: history[0]?.id ?? null,
+          };
+        }
         setTree(treeData.entries);
         setStatus(statusData);
         if (historyRevision === "HEAD") {
@@ -364,6 +434,10 @@ export function useWorkspace() {
       setCommits(commitData.commits);
       setCommitTotal(commitData.total);
       setHasMore(commitData.hasMore);
+      loadedHistory.current = {
+        revision: nextRevision,
+        commit: commitData.commits[0]?.id ?? null,
+      };
       setTree(treeData.entries);
       setRevision(nextRevision);
       search.clearQuery();
@@ -474,6 +548,10 @@ export function useWorkspace() {
       setCommitTotal(data.total);
       setHistoryPages(Math.ceil((commits.length + data.commits.length) / 50));
       setHasMore(data.hasMore);
+      loadedHistory.current = {
+        revision: historyRevision,
+        commit: (commits[0] ?? data.commits[0])?.id ?? null,
+      };
     } catch (reason) {
       if (!signal.aborted) {
         setError(reason instanceof Error ? reason.message : "Could not load history.");
