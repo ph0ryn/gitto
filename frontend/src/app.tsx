@@ -9,7 +9,7 @@ import ChangeTree, {
   type ChangeEntry,
 } from "./changeTree";
 import CodeViewer, { MAX_HIGHLIGHT_BYTES } from "./codeViewer";
-import { lineChanges, type LineChange } from "./diffLines";
+import { lineChanges } from "./diffLines";
 import DiffViewer, { type DiffFile, type DiffView } from "./diffViewer";
 import EntryIcon from "./entryIcon";
 import FileTree, { mergeLocalEntries, type TreeEntry } from "./fileTree";
@@ -17,46 +17,7 @@ import { RepositoryCloseButton } from "./repositorySession";
 import SearchResults, { type SearchResult } from "./searchResults";
 import { readViewLocation, writeViewLocation } from "./viewLocation";
 
-type Branch = { name: string; revision: string };
-type Repo = {
-  appVersion: string;
-  name: string;
-  path: string;
-  head: string | null;
-  bare: boolean;
-  branches: Branch[];
-};
-type Commit = {
-  id: string;
-  shortId: string;
-  summary: string;
-  message: string;
-  author: string;
-  time: number;
-  parents: string[];
-};
-type StatusEntry = {
-  path: string;
-  oldPath: string | null;
-  status: string;
-  stats?: ChangeEntry["stats"];
-};
-type Status = {
-  staged: StatusEntry[];
-  unstaged: StatusEntry[];
-  untracked: StatusEntry[];
-  conflicts: StatusEntry[];
-};
-type FileView = {
-  path: string;
-  kind: "text" | "binary" | "tooLarge" | "submodule";
-  content: string | null;
-  size: number;
-  changes?: LineChange[];
-  changesTruncated?: boolean;
-  removed?: boolean;
-};
-type ChangeSource = ChangeEntry["source"];
+import type { ChangeSource, Commit, FileView, Repo, Status, StatusEntry } from "./types";
 
 const EMPTY_STATUS: Status = {
   staged: [],
