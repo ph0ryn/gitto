@@ -72,7 +72,9 @@ impl Git {
 /// time, parents, and the raw message (terminated by Git's record newline).
 fn parse_commit_details(output: &[u8], ids: &[String]) -> Result<Vec<CommitInfo>, Error> {
     let mut fields = output.split(|&byte| byte == 0);
-    debug_assert!(fields.next().is_none_or(|field| field.is_empty()));
+    if !fields.next().is_none_or(|field| field.is_empty()) {
+        return Err(Error::Unsupported("Git commit output is malformed".into()));
+    }
     let mut commits = Vec::new();
     for expected in ids {
         let id_field = fields.next().unwrap_or_default();
