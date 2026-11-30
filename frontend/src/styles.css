@@ -562,8 +562,6 @@ summary.tree-row::-webkit-details-marker {
   font: 11px/1.85 var(--mono);
   tab-size: 4;
   white-space: pre;
-}
-.code-view {
   display: grid;
   grid-template-columns: max-content 1fr;
   align-content: start;

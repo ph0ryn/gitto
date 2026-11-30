@@ -1,0 +1,148 @@
+import { cleanup } from "@testing-library/react";
+import { afterEach, vi } from "vite-plus/test";
+
+import type { TreeEntry } from "./fileTree";
+
+export const repo = {
+  appVersion: "9.8.7",
+  name: "sample-repo",
+  path: "/tmp/sample-repo",
+  head: "main",
+  bare: false,
+  branches: [{ name: "main", revision: "refs/heads/main" }],
+};
+export type TestStatus = {
+  staged: Array<{ path: string; oldPath: string | null; status: string }>;
+  unstaged: Array<{ path: string; oldPath: string | null; status: string }>;
+  untracked: Array<{ path: string; oldPath: string | null; status: string }>;
+  conflicts: Array<{ path: string; oldPath: string | null; status: string }>;
+};
+export const tree: { revision: string; entries: TreeEntry[] } = {
+  revision: "HEAD",
+  entries: [{ name: "README.md", path: "README.md", kind: "blob", size: 24 }],
+};
+export const commits = {
+  total: 1,
+  hasMore: false,
+  commits: [
+    {
+      id: "abc123456789",
+      shortId: "abc1234",
+      summary: "最初のコミット",
+      message: "最初のコミット",
+      author: "Aki",
+      time: 1720000000,
+      parents: [],
+    },
+  ],
+};
+export const status: TestStatus = {
+  staged: [{ path: "src/main.ts", oldPath: null, status: "modified" }],
+  unstaged: [],
+  untracked: [],
+  conflicts: [],
+};
+
+export function response(data: unknown, statusCode = 200) {
+  return Promise.resolve({
+    ok: statusCode >= 200 && statusCode < 300,
+    status: statusCode,
+    json: async () => structuredClone(data),
+  }) as Promise<Response>;
+}
+
+export function installFetch(
+  options: {
+    repoData?: typeof repo;
+    commitData?: typeof commits;
+    statusData?: TestStatus;
+    diffData?: unknown;
+    commitStats?: unknown;
+    diffPromise?: Promise<unknown>;
+    fileContent?: string;
+    searchData?: unknown;
+    trees?: Record<string, typeof tree.entries>;
+    stats?: Record<string, { additions: number; deletions: number; binary?: boolean }>;
+  } = {},
+) {
+  const repoData = options.repoData ?? repo;
+  const statusData = options.statusData ?? status;
+  const diffData = options.diffData ?? {
+    patch: "@@ -1 +1 @@\n-old\n+new",
+    files: [
+      {
+        path: "README.md",
+        oldPath: null,
+        status: "modified",
+        additions: 1,
+        deletions: 1,
+        binary: false,
+        tooLarge: false,
+      },
+    ],
+    truncated: false,
+  };
+  const fetchMock = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async (input: RequestInfo | URL) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "/api/repo") return response(repoData);
+      if (url.startsWith("/api/commits")) return response(options.commitData ?? commits);
+      if (url.startsWith("/api/tree")) {
+        const path = new URL(url, "http://localhost").searchParams.get("path") ?? "";
+        const entries = options.trees ? options.trees[path] : tree.entries;
+        if (!entries) throw new Error(`unexpected tree path: ${path}`);
+        return response({ ...tree, entries });
+      }
+      if (url === "/api/status") return response(statusData);
+      if (url.startsWith("/api/search")) return response(options.searchData);
+      if (url.startsWith("/api/file"))
+        return response({
+          path: new URL(url, "http://localhost").searchParams.get("path"),
+          kind: "text",
+          content: options.fileContent ?? "# gitto\n",
+          size: new TextEncoder().encode(options.fileContent ?? "# gitto\n").length,
+        });
+      if (url.startsWith("/api/diff")) {
+        const query = new URL(url, "http://localhost").searchParams;
+        if (query.get("statsOnly") === "true") {
+          const source = query.get("source");
+          if (source === "commit") return response(options.commitStats ?? diffData);
+          const entries =
+            source === "staged"
+              ? statusData.staged
+              : source === "untracked"
+                ? statusData.untracked
+                : [...statusData.unstaged, ...statusData.conflicts];
+          return response({
+            patch: "",
+            truncated: false,
+            files: entries.map((entry) => ({
+              ...entry,
+              additions: 1,
+              deletions: 1,
+              binary: false,
+              tooLarge: false,
+              ...options.stats?.[`${source}:${entry.path}`],
+            })),
+          });
+        }
+        if (options.diffPromise) await options.diffPromise;
+        return response(diffData);
+      }
+      throw new Error(`unexpected request: ${url}`);
+    });
+  return fetchMock;
+}
+
+export function registerCleanup() {
+  afterEach(() => {
+    cleanup();
+    Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    document.title = "gitto";
+    window.history.replaceState(null, "", "/");
+  });
+}
