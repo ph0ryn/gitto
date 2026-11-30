@@ -47,9 +47,21 @@ export function useWorkspacePolling({
     resetErrors();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let disposed = false;
+    // A change notification that arrives while a refresh is in flight must not be
+    // dropped: the running refresh may predate it, so queue one more pass.
+    let pending = false;
 
     async function tick() {
-      if (document.hidden || controllers.current.workspace) return;
+      if (document.hidden) {
+        // Returning to the page refreshes anyway, so a queued pass is redundant.
+        pending = false;
+        return;
+      }
+      if (controllers.current.workspace) {
+        pending = true;
+        return;
+      }
+      pending = false;
       const controller = new AbortController();
       controllers.current.workspace = controller;
       try {
@@ -64,7 +76,10 @@ export function useWorkspacePolling({
         }
       } finally {
         controllers.current.workspace = null;
-        if (!disposed && !sseManaged) timer = setTimeout(() => void tick(), POLL_INTERVAL);
+        if (!disposed) {
+          if (!sseManaged) timer = setTimeout(() => void tick(), POLL_INTERVAL);
+          else if (pending) void tick();
+        }
       }
     }
 
