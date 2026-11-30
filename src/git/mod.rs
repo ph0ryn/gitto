@@ -155,43 +155,6 @@ impl Git {
             Ok(Some(utf8(resolved.stdout.trim_ascii())?[..7].to_owned()))
         }
     }
-
-    /// Paths recorded in the index with intent-to-add. The libgit2-based
-    /// implementation effectively treated these like plain untracked files
-    /// (its index reader dropped the entries), and this implementation keeps
-    /// that behavior.
-    pub(crate) async fn intent_to_add_paths(&self) -> Result<Vec<String>, Error> {
-        let output = self
-            .capture(&[
-                "status",
-                "--porcelain=v2",
-                "-z",
-                "--untracked-files=no",
-                "--no-renames",
-            ])
-            .await?;
-        parse_intent_records(&output)
-    }
-}
-
-/// Status v2 records with the `.A` worktree status and an all-zero index hash
-/// are intent-to-add entries (deleted entries also carry a zero hash).
-fn parse_intent_records(output: &[u8]) -> Result<Vec<String>, Error> {
-    let mut paths = Vec::new();
-    for record in output.split(|&byte| byte == 0) {
-        if !record.starts_with(b"1 .A ") {
-            continue;
-        }
-        let mut fields = record.splitn(9, |&byte| byte == b' ');
-        for _ in 0..7 {
-            fields.next();
-        }
-        let hash = fields.next().unwrap_or_default();
-        if !hash.is_empty() && hash.iter().all(|&byte| byte == b'0') {
-            paths.push(utf8(fields.next().unwrap_or_default())?.to_owned());
-        }
-    }
-    Ok(paths)
 }
 
 /// Split one NUL- or TAB-delimited record at its first occurrence of `byte`.
@@ -266,22 +229,5 @@ mod tests {
             assert!(validate_path(path, false).is_err(), "{path:?}");
         }
         assert!(validate_path("", true).is_ok());
-    }
-
-    #[test]
-    fn intent_to_add_records_are_detected_by_their_null_index_hash() {
-        let output = concat!(
-            "1 .A N... 000000 000000 100644 0000000000000000000000000000000000000000 ",
-            "0000000000000000000000000000000000000000 ita.txt\0",
-            "1 AM N... 100644 100644 100644 0000000000000000000000000000000000000000 ",
-            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 real.txt\0renamed.txt\0",
-            "? unt.txt\0",
-            "2 R. N... 100644 100644 100644 abc def R100 renamed.txt\0new.txt\0old.txt\0",
-            "1 D. N... 100644 000000 000000 abc 0000000000000000000000000000000000000000 deleted.txt\0",
-        );
-        assert_eq!(
-            parse_intent_records(output.as_bytes()).unwrap(),
-            ["ita.txt"]
-        );
     }
 }

@@ -1,9 +1,6 @@
 use super::{Error, Git, command, types::*};
 use tokio::io::AsyncReadExt;
 
-/// The empty blob marks intent-to-add entries until they are really staged.
-const EMPTY_BLOB: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
-
 /// One `ls-files --stage` / `ls-files -u` record.
 #[derive(Debug, PartialEq)]
 pub(crate) struct IndexEntry {
@@ -169,19 +166,6 @@ impl Git {
             .iter()
             .find(|entry| entry.stage == 0)
             .ok_or_else(|| Error::NotFound("File is not in the index (or is conflicted)".into()))?;
-        // The libgit2-based implementation could not see intent-to-add entries;
-        // keep reporting them as missing from the index.
-        if entry.oid == EMPTY_BLOB
-            && self
-                .intent_to_add_paths()
-                .await?
-                .iter()
-                .any(|intent| intent == path)
-        {
-            return Err(Error::NotFound(
-                "File is not in the index (or is conflicted)".into(),
-            ));
-        }
         self.blob_content(path.to_owned(), &entry.oid).await
     }
 
@@ -196,8 +180,7 @@ impl Git {
         parse_index_entries(&output.stdout)
     }
 
-    /// Blob content with the same text/binary/too-large classification as the
-    /// previous implementation.
+    /// Blob content classified as text, binary, or too large.
     pub(crate) async fn blob_content(&self, path: String, oid: &str) -> Result<FileContent, Error> {
         let Some((size, blob)) = self.cat_blob(oid, MAX_CONTENT).await? else {
             return Err(Error::NotFound("File is not in the index".into()));
@@ -276,7 +259,9 @@ impl Git {
     }
 }
 
-/// Match libgit2's blob heuristic without creating a blob in the repository.
+/// Classify content as binary from its leading 8000 bytes, which are ignored
+/// when a UTF-8 BOM starts the sample: a NUL byte, or more nonprintable than
+/// printable bytes (allowed one nonprintable per 128 printable), means binary.
 pub(crate) fn binary_content(bytes: &[u8]) -> bool {
     let sample = &bytes[..bytes.len().min(8000)];
     let sample = sample.strip_prefix(b"\xef\xbb\xbf").unwrap_or(sample);

@@ -9,25 +9,24 @@ impl Git {
             return Ok(WorkingStatus::default());
         }
         let head = self.head_commit_id().await?;
-        let intent = self.intent_to_add_paths().await?;
         let conflicts = self.conflict_changes(&head).await?;
         let (conflict_paths, submodule_dirs) = conflict_scope(&conflicts);
         let hidden = |path: &str| is_hidden(path, &conflict_paths, &submodule_dirs);
 
         let staged = self
-            .tracked_changes(DiffSource::Staged, &head, &conflict_paths, &[])
+            .tracked_changes(DiffSource::Staged, &head, &conflict_paths)
             .await?
             .into_iter()
             .filter(|change| !hidden(&change.path))
             .collect();
         let unstaged = self
-            .tracked_changes(DiffSource::Unstaged, &head, &conflict_paths, &intent)
+            .tracked_changes(DiffSource::Unstaged, &head, &conflict_paths)
             .await?
             .into_iter()
             .filter(|change| !hidden(&change.path))
             .collect();
         let untracked = self
-            .untracked_changes(&intent)
+            .untracked_changes()
             .await?
             .into_iter()
             .filter(|change| !hidden(&change.path))

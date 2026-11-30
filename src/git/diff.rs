@@ -185,7 +185,7 @@ impl Git {
             positional.push(path.clone());
         }
         let tracked = self
-            .tracked_entries(&opts, &positional, &HashSet::new(), &[])
+            .tracked_entries(&opts, &positional, &HashSet::new())
             .await?;
         let patch_args = patch_args(&opts, &positional);
         self.build_result(
@@ -199,18 +199,10 @@ impl Git {
     }
 
     /// Staged, unstaged, untracked, and worktree diffs, with untracked files
-    /// synthesized the way the previous libgit2 implementation printed them.
+    /// synthesized as added files.
     async fn worktree_diff(&self, query: &DiffQuery) -> Result<DiffResult, Error> {
         let source = query.source;
         let head = self.head_commit_id().await?;
-        let intent: Vec<String> = if matches!(
-            source,
-            DiffSource::Unstaged | DiffSource::Untracked | DiffSource::Worktree
-        ) {
-            self.intent_to_add_paths().await?
-        } else {
-            Vec::new()
-        };
         let conflicts = if source == DiffSource::Untracked {
             Vec::new()
         } else {
@@ -224,18 +216,16 @@ impl Git {
         let tracked = if source == DiffSource::Untracked {
             Vec::new()
         } else {
-            self.tracked_entries(&opts, &positional, &conflict_paths, &intent)
+            self.tracked_entries(&opts, &positional, &conflict_paths)
                 .await?
         };
         let synthesized = if matches!(source, DiffSource::Worktree | DiffSource::Untracked) {
-            self.synthesized_untracked(&intent, query.path.as_deref())
-                .await?
+            self.synthesized_untracked(query.path.as_deref()).await?
         } else {
             Vec::new()
         };
 
-        let mut skippable = conflict_paths.clone();
-        skippable.extend(intent.iter().cloned());
+        let skippable = conflict_paths.clone();
         let mut result = self
             .build_result(
                 if tracked.is_empty() {
@@ -269,18 +259,15 @@ impl Git {
         source: DiffSource,
         head: &str,
         conflicts: &HashSet<String>,
-        intent: &[String],
     ) -> Result<Vec<Change>, Error> {
         let (opts, positional) = worktree_diff_args(source, head, None);
-        let entries = self
-            .tracked_entries(&opts, &positional, conflicts, intent)
-            .await?;
+        let entries = self.tracked_entries(&opts, &positional, conflicts).await?;
         Ok(entries.into_iter().map(DiffEntry::change).collect())
     }
 
     /// Untracked changes with statistics, matching `diff --source=untracked`.
-    pub(crate) async fn untracked_changes(&self, intent: &[String]) -> Result<Vec<Change>, Error> {
-        let entries = self.synthesized_untracked(intent, None).await?;
+    pub(crate) async fn untracked_changes(&self) -> Result<Vec<Change>, Error> {
+        let entries = self.synthesized_untracked(None).await?;
         Ok(entries.into_iter().map(DiffEntry::change).collect())
     }
 
@@ -306,7 +293,6 @@ impl Git {
         opts: &[String],
         positional: &[String],
         conflicts: &HashSet<String>,
-        intent: &[String],
     ) -> Result<Vec<DiffEntry>, Error> {
         let mut raw_args: Vec<&str> = opts.iter().map(String::as_str).collect();
         raw_args.extend(["--raw", "-z", "--abbrev=40"]);
@@ -335,7 +321,6 @@ impl Git {
             if record.letter == b'U'
                 || conflicts.contains(&record.new_path)
                 || conflicts.contains(&record.old_path)
-                || intent.iter().any(|path| path == &record.new_path)
             {
                 continue;
             }
@@ -425,11 +410,9 @@ impl Git {
         }
     }
 
-    /// Untracked worktree files (plus intent-to-add ones) as synthesized
-    /// additions, matching the patch shape the libgit2 implementation printed.
+    /// Untracked worktree files as synthesized additions with new-file patches.
     async fn synthesized_untracked(
         &self,
-        intent: &[String],
         path_filter: Option<&str>,
     ) -> Result<Vec<DiffEntry>, Error> {
         let output = self
@@ -444,7 +427,6 @@ impl Git {
             .filter(|record| !record.is_empty())
             .map(|path| super::utf8(path).map(str::to_owned))
             .collect::<Result<_, _>>()?;
-        paths.extend(intent.iter().cloned());
         paths.sort();
         paths.dedup();
 
@@ -1045,7 +1027,8 @@ fn strip_prefix_path(path: &[u8], prefix: &[u8]) -> Option<String> {
     super::utf8(path).ok().map(str::to_owned)
 }
 
-/// Unified diff body of a new file, in the shape libgit2 printed.
+/// Unified diff body of a new file, in the form `git diff` prints for an
+/// addition.
 fn text_untracked_patch(path: &str, mode: u32, bytes: &[u8], text: &str) -> String {
     let mut patch = format!(
         "diff --git a/{path} b/{path}\nnew file mode {mode:06o}\nindex 0000000..{}\n",
