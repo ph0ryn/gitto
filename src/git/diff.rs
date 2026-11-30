@@ -1059,7 +1059,7 @@ fn text_untracked_patch(path: &str, mode: u32, bytes: &[u8], text: &str) -> Stri
     }
     let count = lines.len();
     patch.push_str(&format!(
-        "@@ -0,0 +1{}\n",
+        "@@ -0,0 +1{} @@\n",
         if count == 1 {
             String::new()
         } else {
@@ -1184,5 +1184,22 @@ fn range_count(range: &str) -> usize {
     match range.split_once(',') {
         Some((_, count)) => count.parse().unwrap_or(0),
         None => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untracked_patch_hunk_headers_match_git_format() {
+        let single = text_untracked_patch("new.txt", 0o100644, b"one\n", "one\n");
+        assert!(single.contains("\n@@ -0,0 +1 @@\n+one\n"));
+
+        let multiple = text_untracked_patch("new.txt", 0o100644, b"one\ntwo\n", "one\ntwo\n");
+        assert!(multiple.contains("\n@@ -0,0 +1,2 @@\n+one\n+two\n"));
+
+        let unterminated = text_untracked_patch("new.txt", 0o100644, b"one", "one");
+        assert!(unterminated.contains("\n@@ -0,0 +1 @@\n+one\n\\ No newline at end of file\n"));
     }
 }
