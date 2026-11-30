@@ -1,8 +1,12 @@
-{ pkgs, frontend }:
+{
+  pkgs,
+  frontend,
+  version,
+}:
 
 pkgs.rustPlatform.buildRustPackage {
   pname = "gitto";
-  version = "0.2.1";
+  inherit version;
   src = pkgs.lib.fileset.toSource {
     root = ../.;
     fileset = pkgs.lib.fileset.unions (

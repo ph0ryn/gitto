@@ -1,5 +1,6 @@
 {
   pkgs,
+  version,
   frontend,
   gitto,
 }:
@@ -19,11 +20,9 @@ let
     );
   };
 
-  frontendSource = frontend.src;
-
   rustClippy = pkgs.rustPlatform.buildRustPackage {
     pname = "gitto-backend-clippy";
-    version = "0.2.1";
+    inherit version;
     src = source;
     cargoLock.lockFile = ../Cargo.lock;
 
@@ -66,43 +65,29 @@ let
         touch "$out"
       '';
 
+  # Fully offline: dependencies come from frontend.pnpmDeps via pnpmConfigHook.
   pnpmCheck =
     name: script:
-    let
-      recipe = pkgs.stdenvNoCC.mkDerivation {
-        pname = "gitto-frontend-${name}";
-        version = "0.2.1";
-        src = frontendSource;
-        inherit (frontend) nativeBuildInputs configurePhase impureEnvVars;
-        env.CI = "true";
-        dontFixup = true;
-        # A predictable success marker must not be accepted from a substituter.
-        allowSubstitutes = false;
-        preferLocalBuild = true;
-        buildPhase = ''
-          runHook preBuild
-          export VP_PACKAGE_MANAGER="pnpm@${pkgs.pnpm.version}"
-          pnpm run ${script}
-          ${pkgs.lib.optionalString (script == "build") ''
-            diff -r ${frontend}/dist dist
-          ''}
-          runHook postBuild
-        '';
-        installPhase = ''
-          printf %s "$checkKey" > "$out"
-        '';
-      };
-      # Networked checks must invalidate on source, tool, or check recipe changes,
-      # even when those changes leave the frontend's dist output unchanged.
-      checkKey = builtins.hashString "sha256" (builtins.unsafeDiscardStringContext recipe.drvPath);
-    in
-    recipe.overrideAttrs {
-      inherit checkKey;
-      outputHashAlgo = "sha256";
-      outputHashMode = "flat";
-      outputHash = builtins.hashString "sha256" checkKey;
+    pkgs.stdenvNoCC.mkDerivation {
+      pname = "gitto-frontend-${name}";
+      inherit version;
+      src = frontend.src;
+      inherit (frontend) pnpmDeps;
+      inherit (frontend) nativeBuildInputs;
+      env = frontend.pnpmEnv;
+      dontFixup = true;
+      buildPhase = ''
+        runHook preBuild
+        pnpm run ${script}
+        ${pkgs.lib.optionalString (script == "build") ''
+          diff -r ${frontend}/dist dist
+        ''}
+        runHook postBuild
+      '';
+      installPhase = ''
+        touch "$out"
+      '';
     };
-
 in
 {
   backend-tests = gitto;

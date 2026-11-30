@@ -9,6 +9,8 @@
       nixpkgs,
     }:
     let
+      version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
+
       systems = [
         "x86_64-linux"
         "aarch64-linux"
@@ -19,10 +21,10 @@
         pkgs:
         let
           frontend = import ./nix/frontend.nix {
-            inherit pkgs;
+            inherit pkgs version;
           };
           gitto = import ./nix/package.nix {
-            inherit pkgs frontend;
+            inherit pkgs frontend version;
           };
         in
         {
@@ -89,7 +91,12 @@
           frontend = self.packages.${system}.frontend;
           gitto = self.packages.${system}.gitto;
           checks = import ./nix/checks.nix {
-            inherit pkgs frontend gitto;
+            inherit
+              pkgs
+              frontend
+              gitto
+              version
+              ;
           };
         in
         checks

@@ -1,6 +1,8 @@
-{ pkgs }:
+{ pkgs, version }:
 
 let
+  pname = "gitto-frontend";
+
   src = pkgs.lib.fileset.toSource {
     root = ../frontend;
     fileset = pkgs.lib.fileset.unions [
@@ -10,41 +12,47 @@ let
       ../frontend/pnpm-lock.yaml
       ../frontend/src
       ../frontend/tsconfig.json
+      ../frontend/vite.config.test.ts
       ../frontend/vite.config.ts
     ];
   };
+
+  # pnpm 12 in nixpkgs must not follow the `packageManager` field pinned to
+  # pnpm 11 in package.json, and vp resolves the package manager itself.
+  pnpmEnv = {
+    CI = "true";
+    npm_config_manage_package_manager_versions = "false";
+    VP_PACKAGE_MANAGER = "pnpm@${pkgs.pnpm.version}";
+  };
+
+  # Fetched once from the registry; every offline pnpm derivation below
+  # replays this store. Only pnpm-lock.yaml changes this hash, so editing
+  # frontend sources never invalidates it.
+  pnpmDeps = pkgs.fetchPnpmDeps {
+    inherit pname src;
+    fetcherVersion = 4;
+    hash = "sha256-5zJC+zrFaYRqVhuBWhiDfnyL2JWnJfDMD1amew8XyR0=";
+    env = pnpmEnv;
+  };
 in
 pkgs.stdenvNoCC.mkDerivation {
-  pname = "gitto-frontend";
-  version = "0.2.1";
-  inherit src;
-
-  # Verify the built assets, not the package manager's internal store format.
-  outputHashAlgo = "sha256";
-  outputHashMode = "recursive";
-  outputHash = "sha256-L1+aFIWLcXdWhqnUB9RsXH7GAXZ4s3G+EagZXcSnSCI=";
+  inherit
+    pname
+    version
+    src
+    pnpmDeps
+    ;
 
   nativeBuildInputs = [
     pkgs.nodejs_24
     pkgs.pnpm
-    pkgs.cacert
-    pkgs.writableTmpDirAsHomeHook
+    pkgs.pnpmConfigHook
   ];
 
-  impureEnvVars = pkgs.lib.fetchers.proxyImpureEnvVars;
-  env.CI = "true";
-
-  configurePhase = ''
-    runHook preConfigure
-    export npm_config_manage_package_manager_versions=false
-    export pnpm_config_pm_on_fail=ignore
-    pnpm install --frozen-lockfile --ignore-scripts
-    runHook postConfigure
-  '';
+  env = pnpmEnv;
 
   buildPhase = ''
     runHook preBuild
-    export VP_PACKAGE_MANAGER="pnpm@${pkgs.pnpm.version}"
     pnpm run build
     runHook postBuild
   '';
@@ -55,4 +63,8 @@ pkgs.stdenvNoCC.mkDerivation {
     cp -r dist "$out/"
     runHook postInstall
   '';
+
+  passthru = {
+    inherit src pnpmDeps pnpmEnv;
+  };
 }
