@@ -360,8 +360,18 @@ async fn events(
             }
         })
         .await?;
+    // Capture the baseline before answering so a repository edited right after the
+    // stream opens still produces a change event.
+    let fingerprint = repository_fingerprint(&path).await;
     let (sender, receiver) = mpsc::channel(16);
-    tokio::spawn(stream_repository_events(state, id, path, closed, sender));
+    tokio::spawn(stream_repository_events(
+        state,
+        id,
+        path,
+        fingerprint,
+        closed,
+        sender,
+    ));
     Ok(Sse::new(EventStream(receiver))
         .keep_alive(KeepAlive::default())
         .into_response())
@@ -381,10 +391,10 @@ async fn stream_repository_events(
     state: ServerState,
     id: String,
     path: PathBuf,
+    mut fingerprint: Option<String>,
     mut closed: broadcast::Receiver<String>,
     sender: mpsc::Sender<Result<Event, std::convert::Infallible>>,
 ) {
-    let mut fingerprint = repository_fingerprint(&path);
     let mut changes = tokio::time::interval_at(
         tokio::time::Instant::now() + CHANGE_POLL_INTERVAL,
         CHANGE_POLL_INTERVAL,
@@ -398,7 +408,7 @@ async fn stream_repository_events(
             // The stream body was dropped (client disconnected); release its slot.
             _ = sender.closed() => break,
             _ = changes.tick() => {
-                let current = repository_fingerprint(&path);
+                let current = repository_fingerprint(&path).await;
                 if current != fingerprint {
                     fingerprint = current;
                     let version = fingerprint.as_deref().unwrap_or("unknown");
@@ -461,58 +471,166 @@ async fn stream_repository_events(
         .await;
 }
 
-/// A cheap identity of the repository's on-disk Git metadata, recomputed without any
-/// Git object walks: modification times and sizes of the HEAD, index, reflog, and the
-/// full ref tree (a handful of tiny files) plus the worktree root directory.
-fn repository_fingerprint(path: &FsPath) -> Option<String> {
-    let git_directory = match fs::symlink_metadata(path.join(".git")) {
-        Ok(metadata) if metadata.is_dir() => path.join(".git"),
-        _ => path.to_path_buf(),
-    };
+/// A cheap identity of the repository state, recomputed without any Git object walks:
+/// the modification times and sizes of the Git metadata (HEAD, index, reflog, and ref
+/// tree), the worktree root, and every path `git status` reports.
+async fn repository_fingerprint(path: &FsPath) -> Option<String> {
+    let status = worktree_status(path).await;
+    let root = path.to_path_buf();
+    tokio::task::spawn_blocking(move || fingerprint(&root, &status))
+        .await
+        .ok()
+}
+
+/// Hash the Git metadata and the working-tree entries named by `status`. A clean file
+/// edit changes the status records; saving an already-modified file again changes its
+/// size or modification time.
+fn fingerprint(root: &FsPath, status: &[u8]) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    fn stat_file(path: &FsPath, hasher: &mut impl Hasher) {
-        match fs::symlink_metadata(path) {
-            Ok(metadata) => {
-                hasher.write_u8(1);
-                hasher.write_u64(metadata.len());
-                match metadata
-                    .modified()
-                    .ok()
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                {
-                    Some(time) => hasher.write_u128(time.as_nanos()),
-                    None => hasher.write_u8(0),
-                }
+    let directories = git_directories(root);
+    let mut observed = vec![directories.git, directories.common];
+    observed.dedup();
+    for directory in &observed {
+        for relative in ["HEAD", "index", "packed-refs", "logs/HEAD"] {
+            hash_file(&directory.join(relative), &mut hasher);
+        }
+        hash_tree(&directory.join("refs"), &mut hasher);
+    }
+    hash_file(root, &mut hasher);
+    hasher.write(status);
+    for relative in status_paths(status) {
+        hasher.write(relative.as_os_str().as_encoded_bytes());
+        hash_file(&root.join(relative), &mut hasher);
+    }
+    format!("{:016x}", hasher.finish())
+}
+
+/// The Git directories that define one worktree: the per-worktree gitdir that holds
+/// HEAD and the index, and the shared common directory that holds refs.
+#[derive(Debug, PartialEq, Eq)]
+struct GitDirectories {
+    git: PathBuf,
+    common: PathBuf,
+}
+
+/// Resolve a checkout's Git directories. A linked worktree has a `.git` file pointing
+/// at `<main>/.git/worktrees/<name>`, and that gitdir's `commondir` file points back at
+/// the shared repository metadata.
+fn git_directories(root: &FsPath) -> GitDirectories {
+    let dot_git = root.join(".git");
+    let git = if dot_git.is_dir() {
+        dot_git
+    } else {
+        worktree_git_target(&dot_git)
+            .map(|target| resolve_git_path(root, &target))
+            // A bare repository is its own git directory.
+            .unwrap_or_else(|| root.to_path_buf())
+    };
+    let common = fs::read_to_string(git.join("commondir"))
+        .ok()
+        .map(|target| target.trim().to_owned())
+        .filter(|target| !target.is_empty())
+        .map(|target| resolve_git_path(&git, FsPath::new(&target)))
+        .unwrap_or_else(|| git.clone());
+    GitDirectories { git, common }
+}
+
+/// The `gitdir:` target of a linked worktree's `.git` file.
+fn worktree_git_target(dot_git: &FsPath) -> Option<PathBuf> {
+    let contents = fs::read_to_string(dot_git).ok()?;
+    contents
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|target| !target.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Resolve a path Git wrote into a pointer file relative to that file's directory.
+fn resolve_git_path(base: &FsPath, target: &FsPath) -> PathBuf {
+    let path = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        base.join(target)
+    };
+    fs::canonicalize(&path).unwrap_or(path)
+}
+
+/// `git status --porcelain=v1 -z` output, naming every changed and untracked path.
+/// A bare repository has no working tree and a damaged one cannot be described; both
+/// leave the metadata part of the fingerprint to detect changes.
+async fn worktree_status(path: &FsPath) -> Vec<u8> {
+    match git::Git::open(path)
+        .output(&["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+        .await
+    {
+        Ok(output) if output.ok() => output.stdout,
+        _ => Vec::new(),
+    }
+}
+
+/// The changed paths in `git status --porcelain=v1 -z` output. Rename and copy records
+/// carry the original path in the next NUL-separated record.
+fn status_paths(output: &[u8]) -> Vec<PathBuf> {
+    let mut records = output.split(|&byte| byte == 0);
+    let mut paths = Vec::new();
+    while let Some(record) = records.next() {
+        if record.len() < 4 || record[2] != b' ' {
+            continue;
+        }
+        paths.push(PathBuf::from(
+            String::from_utf8_lossy(&record[3..]).into_owned(),
+        ));
+        if record[..2]
+            .iter()
+            .any(|letter| matches!(letter, b'R' | b'C'))
+            && let Some(original) = records.next().filter(|record| !record.is_empty())
+        {
+            paths.push(PathBuf::from(
+                String::from_utf8_lossy(original).into_owned(),
+            ));
+        }
+    }
+    paths
+}
+
+fn hash_file(path: &FsPath, hasher: &mut impl Hasher) {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            hasher.write_u8(1);
+            hasher.write_u64(metadata.len());
+            match metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            {
+                Some(time) => hasher.write_u128(time.as_nanos()),
+                None => hasher.write_u8(0),
             }
+        }
+        Err(_) => hasher.write_u8(0),
+    }
+}
+
+fn hash_tree(directory: &FsPath, hasher: &mut impl Hasher) {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(_) => return hasher.write_u8(0),
+    };
+    let mut names: Vec<_> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name())
+        .collect();
+    names.sort();
+    for name in names {
+        hasher.write(name.as_encoded_bytes());
+        let child = directory.join(&name);
+        match fs::symlink_metadata(&child) {
+            Ok(metadata) if metadata.is_dir() => hash_tree(&child, hasher),
+            Ok(_) => hash_file(&child, hasher),
             Err(_) => hasher.write_u8(0),
         }
     }
-    fn stat_tree(directory: &FsPath, hasher: &mut impl Hasher) {
-        let entries = match fs::read_dir(directory) {
-            Ok(entries) => entries,
-            Err(_) => return hasher.write_u8(0),
-        };
-        let mut names: Vec<_> = entries
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.file_name())
-            .collect();
-        names.sort();
-        for name in names {
-            hasher.write(name.as_encoded_bytes());
-            let child = directory.join(&name);
-            match fs::symlink_metadata(&child) {
-                Ok(metadata) if metadata.is_dir() => stat_tree(&child, hasher),
-                Ok(_) => stat_file(&child, hasher),
-                Err(_) => hasher.write_u8(0),
-            }
-        }
-    }
-    for relative in ["HEAD", "index", "packed-refs", "logs/HEAD"] {
-        stat_file(&git_directory.join(relative), &mut hasher);
-    }
-    stat_tree(&git_directory.join("refs"), &mut hasher);
-    stat_file(path, &mut hasher);
-    Some(format!("{:016x}", hasher.finish()))
 }
 
 async fn read_repository(
@@ -776,6 +894,141 @@ mod tests {
             );
             std::fs::remove_dir_all(&self.directory).unwrap();
         }
+    }
+
+    struct TempDirectory(PathBuf);
+
+    impl TempDirectory {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let directory = std::env::temp_dir().join(format!(
+                "gitto-fingerprint-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&directory).unwrap();
+            Self(directory)
+        }
+
+        fn path(&self, relative: &str) -> PathBuf {
+            self.0.join(relative)
+        }
+    }
+
+    impl Drop for TempDirectory {
+        fn drop(&mut self) {
+            assert_eq!(self.0.parent(), Some(std::env::temp_dir().as_path()));
+            assert!(
+                self.0
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("gitto-fingerprint-")
+            );
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn linked_worktree_git_files_resolve_to_the_shared_git_directory() {
+        let tree = TempDirectory::new();
+        let worktree_git = tree.path("main/.git/worktrees/topic");
+        fs::create_dir_all(worktree_git.join("logs")).unwrap();
+        fs::create_dir_all(tree.path("main/.git/refs")).unwrap();
+        fs::write(worktree_git.join("commondir"), "../..\n").unwrap();
+        fs::write(worktree_git.join("HEAD"), "ref: refs/heads/topic\n").unwrap();
+        let checkout = tree.path("checkout");
+        fs::create_dir(&checkout).unwrap();
+        fs::write(
+            checkout.join(".git"),
+            format!("gitdir: {}\n", worktree_git.display()),
+        )
+        .unwrap();
+
+        let directories = git_directories(&checkout);
+        assert_eq!(directories.git, fs::canonicalize(&worktree_git).unwrap());
+        assert_eq!(
+            directories.common,
+            fs::canonicalize(tree.path("main/.git")).unwrap()
+        );
+
+        // Git may write the pointer relative to the checkout.
+        fs::write(
+            checkout.join(".git"),
+            "gitdir: ../main/.git/worktrees/topic\n",
+        )
+        .unwrap();
+        assert_eq!(git_directories(&checkout), directories);
+    }
+
+    #[test]
+    fn fingerprint_follows_a_linked_worktree_and_its_shared_refs() {
+        let tree = TempDirectory::new();
+        let worktree_git = tree.path("main/.git/worktrees/topic");
+        fs::create_dir_all(worktree_git.join("logs")).unwrap();
+        fs::create_dir_all(tree.path("main/.git/refs/heads")).unwrap();
+        fs::write(worktree_git.join("commondir"), "../..\n").unwrap();
+        fs::write(worktree_git.join("HEAD"), "ref: refs/heads/topic\n").unwrap();
+        fs::write(worktree_git.join("index"), b"1").unwrap();
+        let checkout = tree.path("checkout");
+        fs::create_dir(&checkout).unwrap();
+        fs::write(
+            checkout.join(".git"),
+            "gitdir: ../main/.git/worktrees/topic\n",
+        )
+        .unwrap();
+
+        let before = fingerprint(&checkout, b"");
+        fs::write(worktree_git.join("HEAD"), "ref: refs/heads/topic-two\n").unwrap();
+        let after = fingerprint(&checkout, b"");
+        assert_ne!(before, after, "HEAD in the worktree gitdir must count");
+
+        fs::write(tree.path("main/.git/refs/heads/topic-two"), b"0123").unwrap();
+        assert_ne!(after, fingerprint(&checkout, b""), "shared refs must count");
+    }
+
+    #[test]
+    fn fingerprint_changes_when_a_working_tree_file_is_saved() {
+        let tree = TempDirectory::new();
+        let file = tree.path("src/main.rs");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"one\n").unwrap();
+        let status = b" M src/main.rs\0";
+        let clean = fingerprint(&tree.0, b"");
+        let dirty = fingerprint(&tree.0, status);
+        assert_ne!(clean, dirty, "a newly modified file must count");
+
+        fs::write(&file, b"one\ntwo\n").unwrap();
+        let edited = fingerprint(&tree.0, status);
+        assert_ne!(dirty, edited, "editing a modified file must count");
+
+        // Saving the already-modified file with the same size still moves its mtime.
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(2_000_000_000)),
+            )
+            .unwrap();
+        assert_ne!(edited, fingerprint(&tree.0, status));
+    }
+
+    #[test]
+    fn status_paths_include_nested_and_renamed_paths() {
+        let paths = status_paths(b" M src/main.rs\0R  src/new.rs\0src/old.rs\0?? notes.txt\0");
+        assert_eq!(
+            paths,
+            [
+                PathBuf::from("src/main.rs"),
+                PathBuf::from("src/new.rs"),
+                PathBuf::from("src/old.rs"),
+                PathBuf::from("notes.txt"),
+            ]
+        );
     }
 
     async fn json(response: Response) -> serde_json::Value {
