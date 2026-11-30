@@ -56,23 +56,6 @@ impl IntoResponse for git::Error {
     }
 }
 
-/// Temporary shim: `server.rs` still resolves repositories with `git2`; the
-/// coordinator will replace that call with `git::discover_repository_root` and
-/// drop `git2` from `Cargo.toml` during integration.
-impl From<git2::Error> for git::Error {
-    fn from(error: git2::Error) -> Self {
-        match error.code() {
-            git2::ErrorCode::NotFound | git2::ErrorCode::UnbornBranch => {
-                git::Error::NotFound(error.to_string())
-            }
-            git2::ErrorCode::InvalidSpec | git2::ErrorCode::Ambiguous => {
-                git::Error::Invalid(error.to_string())
-            }
-            _ => git::Error::Git(error.to_string()),
-        }
-    }
-}
-
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/repo", get(repo))

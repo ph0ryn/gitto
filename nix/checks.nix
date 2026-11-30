@@ -28,8 +28,6 @@ let
 
     nativeBuildInputs = [
       pkgs.clippy
-      pkgs.cmake
-      pkgs.pkg-config
     ];
 
     preBuild = ''

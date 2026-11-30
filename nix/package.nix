@@ -24,13 +24,21 @@ pkgs.rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../Cargo.lock;
 
   nativeBuildInputs = [
-    pkgs.cmake
-    pkgs.pkg-config
+    pkgs.makeWrapper
+  ];
+
+  nativeCheckInputs = [
+    pkgs.git
   ];
 
   preBuild = ''
     mkdir -p frontend/dist
     cp -r ${frontend}/dist/. frontend/dist/
+  '';
+
+  postFixup = ''
+    wrapProgram "$out/bin/gitto" \
+      --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.git ]}
   '';
 
   doCheck = true;

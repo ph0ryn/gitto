@@ -9,7 +9,6 @@ readme = "README.md"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 futures-core = "0.3"
-git2 = { version = "0.20", default-features = false, features = ["vendored-libgit2"] }
 getrandom = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }

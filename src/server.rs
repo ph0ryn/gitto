@@ -131,15 +131,6 @@ impl From<registry::Error> for Failure {
     }
 }
 
-/// Identity is the canonical worktree root (or bare root), never the shared Git directory.
-pub fn repository_path(path: &FsPath) -> Result<PathBuf, git::Error> {
-    let repository = git2::Repository::discover(path)?;
-    Ok(repository
-        .workdir()
-        .unwrap_or(repository.path())
-        .canonicalize()?)
-}
-
 pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let files = daemon::server_files(cli.port)?;
     let _guard = daemon::cache_lock(&files)?.ok_or("A gitto server already owns this cache")?;
@@ -271,10 +262,9 @@ async fn register(
         )
         .into_response();
     }
-    let path = match tokio::task::spawn_blocking(move || repository_path(&input.path)).await {
-        Ok(Ok(path)) => path,
-        Ok(Err(error)) => return error.into_response(),
-        Err(error) => return Failure::internal(error.to_string()).into_response(),
+    let path = match git::discover_repository_root(&input.path).await {
+        Ok(path) => path,
+        Err(error) => return error.into_response(),
     };
     let result = state
         .mutate(move |sessions| {

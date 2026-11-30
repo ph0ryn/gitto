@@ -763,7 +763,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
     // Reuse the backend's read-only identity logic and reject invalid paths before spawning.
-    let path = crate::server::repository_path(&cli.path)?;
+    let path = crate::git::discover_repository_root(&cli.path).await?;
     let registration = register(&files, cli.port, path).await?;
     drop(startup);
     let url = registration_url(cli.port, &registration.id);

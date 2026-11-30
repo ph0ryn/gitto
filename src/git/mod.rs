@@ -227,31 +227,20 @@ pub(crate) fn path_text(path: &Path) -> Result<&str, Error> {
 }
 
 /// Canonical repository root for a path: the worktree root, or the directory
-/// itself for bare repositories. Used by `server.rs` after the git2 removal;
-/// unused until that integration lands.
-#[allow(dead_code)]
+/// itself for bare repositories.
 pub async fn discover_repository_root(path: &Path) -> Result<PathBuf, Error> {
     let git = Git::open(path);
     let toplevel = git.output(&["rev-parse", "--show-toplevel"]).await?;
     if toplevel.status == 0 {
         let root = utf8(toplevel.stdout.trim_ascii())?;
-        return Ok(PathBuf::from(root));
+        return Ok(tokio::fs::canonicalize(root).await?);
     }
-    if !toplevel.stderr.contains("not a git repository") {
-        // A worktree report should always be available; surface the real failure.
-        return Err(command::failure(&toplevel.stderr));
-    }
-    let git_dir = git
-        .output(&["rev-parse", "--absolute-git-dir"])
-        .await
-        .map_err(|error| match error {
-            Error::Git(_) => command::failure(&toplevel.stderr),
-            error => error,
-        })?;
+    let git_dir = git.output(&["rev-parse", "--absolute-git-dir"]).await?;
     if git_dir.status != 0 {
         return Err(command::failure(&git_dir.stderr));
     }
-    Ok(PathBuf::from(utf8(git_dir.stdout.trim_ascii())?))
+    let root = utf8(git_dir.stdout.trim_ascii())?;
+    Ok(tokio::fs::canonicalize(root).await?)
 }
 
 #[cfg(test)]

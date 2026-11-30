@@ -68,11 +68,9 @@
             packages = [
               pkgs.cargo
               pkgs.clippy
-              pkgs.cmake
               pkgs.git
               pkgs.nixfmt
               pkgs.nodejs_24
-              pkgs.pkg-config
               pkgs.pnpm
               pkgs.rustc
               pkgs.rustfmt
