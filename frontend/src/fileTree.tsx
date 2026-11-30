@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import EntryIcon from "./entryIcon";
 
@@ -45,6 +45,8 @@ export function TreeChevron({ expanded }: { expanded?: boolean }) {
   );
 }
 
+const EMPTY_PATHS: string[] = [];
+
 type FileTreeProps = {
   entries: TreeEntry[];
   selectedPath?: string;
@@ -61,9 +63,13 @@ type FileTreeProps = {
 };
 
 export default function FileTree({ entries, depth = 0, parentPath = "", ...props }: FileTreeProps) {
-  const sorted = mergeLocalEntries(entries, props.localPaths ?? [], parentPath).sort(
-    (a, b) => Number(b.kind === "tree") - Number(a.kind === "tree") || a.name.localeCompare(b.name),
-  );
+  const localPaths = props.localPaths ?? EMPTY_PATHS;
+  const sorted = useMemo(() => {
+    return mergeLocalEntries(entries, localPaths, parentPath).sort(
+      (a, b) =>
+        Number(b.kind === "tree") - Number(a.kind === "tree") || a.name.localeCompare(b.name),
+    );
+  }, [entries, localPaths, parentPath]);
   return (
     <ul className="tree-list">
       {sorted.map((entry) => (
