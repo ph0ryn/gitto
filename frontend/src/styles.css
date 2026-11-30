@@ -746,6 +746,11 @@ summary.tree-row::-webkit-details-marker {
   background: var(--sidebar);
   font-weight: 500;
 }
+.diff-view .load-more {
+  display: block;
+  width: calc(100% - 32px);
+  margin: 12px 16px;
+}
 .inline-error {
   flex-shrink: 0;
   max-height: 25%;

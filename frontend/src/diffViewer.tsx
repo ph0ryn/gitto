@@ -1,12 +1,17 @@
-import { useRef, type CSSProperties } from "react";
+import { useRef, useState, type CSSProperties } from "react";
 
 import { highlightCode, MAX_HIGHLIGHT_BYTES } from "./codeViewer";
 import { parseDiff, type DiffLine } from "./diffLines";
 
 import type { DiffView } from "./types";
 
-// shortcut: render at most 1,000 source lines, revisit when the diff rows are virtualized.
+// Render 1,000 source lines at a time so a huge patch stays responsive while the
+// reader can still page through the whole patch already fetched from the server.
 const MAX_DIFF_LINES = 1000;
+
+function formatCount(value: number) {
+  return value.toLocaleString("en-US");
+}
 
 function highlightLines(lines: string[], path: string, enabled: boolean) {
   const spans: string[] = [];
@@ -23,17 +28,16 @@ function highlightLines(lines: string[], path: string, enabled: boolean) {
     });
 }
 
-function prepareDiff(view: DiffView) {
+function prepareDiff(view: DiffView, limit: number) {
+  const parsed = parseDiff(view.patch);
+  const totalLines = parsed.filter((row) => row.oldLine !== null || row.newLine !== null).length;
+  const linesTruncated = totalLines > limit;
   const groups: { path: string; rows: DiffLine[] }[] = [];
   const highlighting = new TextEncoder().encode(view.patch).length <= MAX_HIGHLIGHT_BYTES;
   let lines = 0;
-  let linesTruncated = false;
-  for (const row of parseDiff(view.patch)) {
+  for (const row of parsed) {
     if (row.oldLine !== null || row.newLine !== null) {
-      if (lines === MAX_DIFF_LINES) {
-        linesTruncated = true;
-        break;
-      }
+      if (lines === limit) break;
       lines++;
     }
     if (row.file) groups.push({ path: row.text, rows: [] });
@@ -87,18 +91,24 @@ function prepareDiff(view: DiffView) {
         }),
       };
     });
-  return { groups: prepared, highlighting, linesTruncated };
+  return { groups: prepared, highlighting, linesTruncated, totalLines };
 }
 
 export default function DiffViewer({ view }: { view: DiffView }) {
+  const identity = `${view.files[0]?.path ?? ""}\u0000${view.patch}`;
+  // A different diff starts at the first page again; polling rebuilds the view
+  // object without changing its content, so it keeps what the reader expanded.
+  const [expanded, setExpanded] = useState({ identity, limit: MAX_DIFF_LINES });
+  if (expanded.identity !== identity) setExpanded({ identity, limit: MAX_DIFF_LINES });
+  const limit = expanded.identity === identity ? expanded.limit : MAX_DIFF_LINES;
   // Polling rebuilds the view object without changing its content; keying the
   // cache on the inputs of prepareDiff skips re-parsing and re-highlighting.
   const cache = useRef<{ key: string; prepared: ReturnType<typeof prepareDiff> } | null>(null);
-  const key = `${view.truncated}\u0000${view.files[0]?.path ?? ""}\u0000${view.patch}`;
+  const key = `${view.truncated}\u0000${identity}\u0000${limit}`;
   if (!cache.current || cache.current.key !== key) {
-    cache.current = { key, prepared: prepareDiff(view) };
+    cache.current = { key, prepared: prepareDiff(view, limit) };
   }
-  const { groups, highlighting, linesTruncated } = cache.current.prepared;
+  const { groups, highlighting, linesTruncated, totalLines } = cache.current.prepared;
   const truncated = view.truncated || linesTruncated;
   const specialFiles = view.files.filter(
     (file) =>
@@ -116,9 +126,13 @@ export default function DiffViewer({ view }: { view: DiffView }) {
     <div className="diff-view">
       {(truncated || (!highlighting && groups.length > 0)) && (
         <div className="diff-summary">
-          {truncated && <span className="diff-truncated">Truncated</span>}
-          {linesTruncated && <span>Showing the first 1,000 lines.</span>}
+          {linesTruncated && (
+            <span>
+              Showing the first {formatCount(limit)} of {formatCount(totalLines)} lines.
+            </span>
+          )}
           {!highlighting && groups.length > 0 && <span>Syntax highlighting disabled</span>}
+          {view.truncated && <span className="diff-truncated">Truncated</span>}
         </div>
       )}
       {specialFiles.length > 0 && (
@@ -224,6 +238,15 @@ export default function DiffViewer({ view }: { view: DiffView }) {
           : No text changes.
         </p>
       ))}
+      {linesTruncated && (
+        <button
+          type="button"
+          className="load-more"
+          onClick={() => setExpanded({ identity, limit: limit + MAX_DIFF_LINES })}
+        >
+          Show {formatCount(MAX_DIFF_LINES)} more lines
+        </button>
+      )}
       {!view.patch && view.files.length === 0 && <p className="diff-message">No diff.</p>}
     </div>
   );

@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import DiffViewer from "./diffViewer";
@@ -21,6 +21,16 @@ function file(path: string, overrides: Partial<DiffFile> = {}): DiffFile {
   };
 }
 
+function largePatch(path: string, lines: number) {
+  return [
+    "--- /dev/null",
+    `+++ b/${path}`,
+    `@@ -0,0 +1,${lines} @@`,
+    ...Array.from({ length: lines }, () => "+x"),
+    "",
+  ].join("\n");
+}
+
 describe("DiffViewer", () => {
   it("shows large diffs as safe plain text", () => {
     const content = `const name = "${"語".repeat(6000)}";\r`;
@@ -37,7 +47,7 @@ describe("DiffViewer", () => {
     expect(screen.getByText("Syntax highlighting disabled")).toBeInTheDocument();
   });
 
-  it("bounds displayed lines across files and marks omitted rows explicitly", () => {
+  it("bounds displayed lines across files and offers the next page", () => {
     const patch = [
       "--- /dev/null",
       "+++ b/one.ts",
@@ -61,14 +71,91 @@ describe("DiffViewer", () => {
     );
 
     expect(container.querySelectorAll("tbody tr[aria-label^='Added line']")).toHaveLength(1000);
-    expect(screen.getByText("Truncated")).toBeInTheDocument();
-    expect(screen.getByText("Showing the first 1,000 lines.")).toBeInTheDocument();
+    expect(screen.getByText("Showing the first 1,000 of 1,200 lines.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show 1,000 more lines" })).toBeInTheDocument();
+    expect(screen.queryByText("Truncated")).not.toBeInTheDocument();
     expect(screen.queryByText(/No text changes/)).not.toBeInTheDocument();
     expect(
       within(screen.getByRole("table", { name: "two.ts diff" })).queryByRole("row", {
         name: "Added line 401",
       }),
     ).not.toBeInTheDocument();
+  });
+
+  it("reveals lines beyond the first 1,000 on demand", () => {
+    const { container } = render(
+      <DiffViewer
+        view={{ patch: largePatch("main.ts", 1200), files: [file("main.ts")], truncated: false }}
+      />,
+    );
+    expect(container.querySelectorAll("tbody tr[aria-label^='Added line']")).toHaveLength(1000);
+    expect(screen.queryByRole("row", { name: "Added line 1200" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show 1,000 more lines" }));
+
+    expect(container.querySelectorAll("tbody tr[aria-label^='Added line']")).toHaveLength(1200);
+    expect(screen.getByRole("row", { name: "Added line 1200" })).toBeInTheDocument();
+    expect(screen.queryByText(/Showing the first/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Show .* more lines/ })).not.toBeInTheDocument();
+    expect(container.querySelector(".diff-summary")).not.toBeInTheDocument();
+  });
+
+  it("resets the visible line budget when a different diff is shown", () => {
+    const first = {
+      patch: largePatch("one.ts", 1200),
+      files: [file("one.ts")],
+      truncated: false,
+    };
+    const second = {
+      patch: largePatch("two.ts", 1200),
+      files: [file("two.ts")],
+      truncated: false,
+    };
+    const { rerender } = render(<DiffViewer view={first} />);
+    fireEvent.click(screen.getByRole("button", { name: "Show 1,000 more lines" }));
+    expect(screen.getByRole("row", { name: "Added line 1200" })).toBeInTheDocument();
+
+    rerender(<DiffViewer view={second} />);
+
+    expect(screen.getByText("Showing the first 1,000 of 1,200 lines.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show 1,000 more lines" })).toBeInTheDocument();
+    expect(screen.queryByRole("row", { name: "Added line 1200" })).not.toBeInTheDocument();
+    expect(
+      within(screen.getByRole("table", { name: "two.ts diff" })).getByRole("row", {
+        name: "Added line 1000",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("keeps the expanded line budget when the same diff content refreshes", () => {
+    const view = {
+      patch: largePatch("one.ts", 1200),
+      files: [file("one.ts")],
+      truncated: false,
+    };
+    const { rerender } = render(<DiffViewer view={view} />);
+    fireEvent.click(screen.getByRole("button", { name: "Show 1,000 more lines" }));
+
+    rerender(
+      <DiffViewer view={{ patch: view.patch, files: [file("one.ts")], truncated: false }} />,
+    );
+
+    expect(screen.getByRole("row", { name: "Added line 1200" })).toBeInTheDocument();
+    expect(screen.queryByText(/Showing the first/)).not.toBeInTheDocument();
+  });
+
+  it("shows server truncation independently of the client line budget", () => {
+    render(
+      <DiffViewer
+        view={{ patch: largePatch("main.ts", 1200), files: [file("main.ts")], truncated: true }}
+      />,
+    );
+
+    expect(screen.getByText("Truncated")).toBeInTheDocument();
+    expect(screen.getByText("Showing the first 1,000 of 1,200 lines.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Show 1,000 more lines" }));
+    expect(screen.getByRole("row", { name: "Added line 1200" })).toBeInTheDocument();
+    expect(screen.getByText("Truncated")).toBeInTheDocument();
   });
 
   it("does not call a file unchanged when truncation happens before its first source row", () => {
@@ -88,7 +175,8 @@ describe("DiffViewer", () => {
       <DiffViewer view={{ patch, files: [file("one.txt"), file("two.txt")], truncated: false }} />,
     );
 
-    expect(screen.getByText("Truncated")).toBeInTheDocument();
+    expect(screen.getByText("Showing the first 1,000 of 1,001 lines.")).toBeInTheDocument();
+    expect(screen.queryByText("Truncated")).not.toBeInTheDocument();
     expect(screen.queryByText(/No text changes/)).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "two.txt" })).not.toBeInTheDocument();
   });
@@ -250,6 +338,8 @@ describe("DiffViewer", () => {
       />,
     );
     expect(screen.getByText("Truncated")).toBeInTheDocument();
+    expect(screen.queryByText(/Showing the first/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Show .* more lines/ })).not.toBeInTheDocument();
     expect(screen.getByRole("row", { name: "Deleted line 1" })).toHaveTextContent("old");
     expect(screen.queryByText(/No text changes/)).not.toBeInTheDocument();
   });
