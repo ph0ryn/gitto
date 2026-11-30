@@ -3,6 +3,7 @@ mod assets;
 mod cli;
 mod daemon;
 mod git;
+mod protocol;
 mod registry;
 mod server;
 

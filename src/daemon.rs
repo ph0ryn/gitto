@@ -16,11 +16,11 @@ use tokio::{net::TcpStream, time};
 
 use crate::{
     cli::{Cli, KillTarget},
+    protocol::{self, Health, PROTOCOL, Register},
     registry::{Registration, RegistrationStatus, Registry},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const PROTOCOL: u32 = 1;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -55,12 +55,6 @@ struct RuntimeMetadata {
     port: u16,
     pid: u32,
     token: String,
-}
-
-#[derive(Deserialize)]
-struct Health {
-    protocol: u32,
-    version: String,
 }
 
 fn cache_namespace(temporary: &Path) -> io::Result<PathBuf> {
@@ -193,7 +187,7 @@ async fn startup_lock(files: &ServerFiles) -> io::Result<CacheLock> {
 
 fn write_metadata(files: &ServerFiles, port: u16, token: &str) -> Result<()> {
     let metadata = RuntimeMetadata {
-        protocol: PROTOCOL,
+        protocol: protocol::PROTOCOL,
         version: env!("CARGO_PKG_VERSION").to_owned(),
         port,
         pid: std::process::id(),
@@ -210,9 +204,7 @@ fn write_metadata(files: &ServerFiles, port: u16, token: &str) -> Result<()> {
 
 /// Call only after holding the process lock and binding the requested port.
 pub fn server_token(files: &ServerFiles, port: u16) -> Result<String> {
-    let mut bytes = [0_u8; 32];
-    getrandom::fill(&mut bytes)?;
-    let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let token = protocol::random_hex(32)?;
     write_metadata(files, port, &token)?;
     Ok(token)
 }
@@ -560,10 +552,6 @@ async fn list_registrations(files: &ServerFiles, port: u16) -> Result<Vec<Regist
 }
 
 async fn register(files: &ServerFiles, port: u16, path: PathBuf) -> Result<Registration> {
-    #[derive(Serialize)]
-    struct Register {
-        path: PathBuf,
-    }
     let body = serde_json::to_vec(&Register { path })?;
     for attempt in 0..3 {
         let client = ensure_server(files, port).await?;
@@ -612,14 +600,86 @@ async fn request_shutdown(client: &ControlClient) -> std::result::Result<(), Con
         .map(|_| ())
 }
 
-async fn stop_server(files: &ServerFiles, port: u16) -> Result<()> {
-    let Some(client) = connect(files, port).await? else {
-        return Err(format!("The gitto server is not running on port {port}").into());
-    };
-    if let Err(error) = request_shutdown(&client).await {
-        return Err(format!("Could not stop the gitto server on port {port}: {error}").into());
+/// Stop a server that cannot answer HTTP any more: signal the PID published in the
+/// private runtime metadata and wait until the process lock is released.
+async fn terminate_hung_server(files: &ServerFiles, port: u16) -> Result<()> {
+    #[cfg(not(unix))]
+    {
+        let _ = (files, port);
+        return Err("The PID fallback requires Unix signals".into());
+    }
+    #[cfg(unix)]
+    {
+        let metadata: RuntimeMetadata = serde_json::from_slice(&fs::read(&files.metadata)?)?;
+        if metadata.protocol != protocol::PROTOCOL
+            || metadata.port != port
+            || metadata.token.len() != 64
+        {
+            return Err("Invalid private gitto runtime metadata".into());
+        }
+        if metadata.pid == std::process::id() {
+            return Err("The runtime metadata points at this process".into());
+        }
+        // SAFETY: kill only delivers a signal to the PID published by the server itself
+        // inside its private cache directory.
+        if unsafe { libc::kill(metadata.pid as libc::pid_t, libc::SIGTERM) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if cache_lock(files)?.is_some() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("The gitto server did not exit after SIGTERM".into());
+            }
+            time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+async fn stop_with_fallback(
+    files: &ServerFiles,
+    port: u16,
+    client: &ControlClient,
+) -> std::result::Result<(), ControlError> {
+    if let Err(error) = request_shutdown(client).await {
+        // A server that just exited between the probe and the request is already stopped;
+        // anything that still answers but cannot stop is hung and needs the PID fallback.
+        match error {
+            ControlError::Offline => return Ok(()),
+            _ => terminate_hung_server(files, port)
+                .await
+                .map_err(|fallback| {
+                    ControlError::Failed(format!("could not stop the server: {fallback}"))
+                })?,
+        }
     }
     Ok(())
+}
+
+async fn stop_server(files: &ServerFiles, port: u16) -> Result<()> {
+    match connect(files, port).await {
+        Ok(Some(client)) => {
+            stop_with_fallback(files, port, &client)
+                .await
+                .map_err(|error| {
+                    format!("Could not stop the gitto server on port {port}: {error}")
+                })?;
+            Ok(())
+        }
+        Ok(None) => Err(format!("The gitto server is not running on port {port}").into()),
+        Err(error) => {
+            // A hung server owns the cache but cannot answer the control protocol; the
+            // PID fallback is the only way to stop it.
+            terminate_hung_server(files, port)
+                .await
+                .map_err(|fallback| {
+                    format!("Could not stop the gitto server on port {port}: {error}; {fallback}")
+                })?;
+            Ok(())
+        }
+    }
 }
 
 async fn stop_servers(temporary: PathBuf) -> Result<Vec<u16>> {
@@ -628,12 +688,15 @@ async fn stop_servers(temporary: PathBuf) -> Result<Vec<u16>> {
     for port in cached_ports(&temporary)? {
         let files = server_files_in(temporary.clone(), port)?;
         match connect(&files, port).await {
-            Ok(Some(client)) => match request_shutdown(&client).await {
+            Ok(Some(client)) => match stop_with_fallback(&files, port, &client).await {
                 Ok(()) => stopped.push(port),
                 Err(error) => failures.push(format!("port {port}: {error}")),
             },
             Ok(None) => {}
-            Err(error) => failures.push(format!("port {port}: {error}")),
+            Err(error) => match terminate_hung_server(&files, port).await {
+                Ok(()) => stopped.push(port),
+                Err(fallback) => failures.push(format!("port {port}: {error}; {fallback}")),
+            },
         }
     }
     if !failures.is_empty() {
@@ -736,10 +799,10 @@ mod tests {
             .route(
                 "/_gitto/health",
                 any(|| async {
-                    Json(serde_json::json!({
-                        "protocol": 1,
-                        "version": env!("CARGO_PKG_VERSION"),
-                    }))
+                    Json(Health {
+                        protocol: protocol::PROTOCOL,
+                        version: env!("CARGO_PKG_VERSION").into(),
+                    })
                 }),
             )
             .route(
@@ -760,9 +823,7 @@ mod tests {
 
     impl TestCache {
         fn new() -> Self {
-            let mut random = [0; 16];
-            getrandom::fill(&mut random).unwrap();
-            let name: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+            let name = protocol::random_hex(16).unwrap();
             let directory = std::env::temp_dir().join(format!("gitto-daemon-unit-{name}"));
             fs::create_dir(&directory).unwrap();
             private_directory(&directory).unwrap();
@@ -944,7 +1005,10 @@ mod tests {
             any(move || {
                 observed.fetch_add(1, Ordering::SeqCst);
                 async {
-                    Json(serde_json::json!({"protocol":1,"version":env!("CARGO_PKG_VERSION")}))
+                    Json(Health {
+                        protocol: protocol::PROTOCOL,
+                        version: env!("CARGO_PKG_VERSION").into(),
+                    })
                 }
             }),
         );
@@ -1024,7 +1088,10 @@ mod tests {
                 match request.uri().path() {
                     "/_gitto/health" => (
                         StatusCode::OK,
-                        Json(serde_json::json!({"protocol":1,"version":env!("CARGO_PKG_VERSION")})),
+                        Json(serde_json::json!({
+                            "protocol": protocol::PROTOCOL,
+                            "version": env!("CARGO_PKG_VERSION"),
+                        })),
                     ),
                     "/unavailable" => (
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -1208,5 +1275,73 @@ mod tests {
                 .to_string()
                 .contains("Use --port <port>")
         );
+    }
+
+    #[cfg(unix)]
+    fn publish_fake_metadata(cache: &TestCache, port: u16, pid: u32) {
+        let metadata = RuntimeMetadata {
+            protocol: protocol::PROTOCOL,
+            version: env!("CARGO_PKG_VERSION").into(),
+            port,
+            pid,
+            token: "a".repeat(64),
+        };
+        fs::write(&cache.0.metadata, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pid_fallback_signals_the_published_process_and_waits_for_its_exit() {
+        let cache = TestCache::new();
+        // A live stand-in for a hung server that cannot answer HTTP.
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        publish_fake_metadata(&cache, 47319, child.id());
+        terminate_hung_server(&cache.0, 47319).await.unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.code().is_none(), "sleep must die from the signal");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pid_fallback_refuses_metadata_that_does_not_describe_the_server() {
+        let cache = TestCache::new();
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        publish_fake_metadata(&cache, 9999, child.id());
+        let error = terminate_hung_server(&cache.0, 47319)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Invalid private gitto runtime metadata"),
+            "{error}"
+        );
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the wrong port must not be signaled"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        publish_fake_metadata(&cache, 47319, std::process::id());
+        let error = terminate_hung_server(&cache.0, 47319)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("points at this process"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pid_fallback_reports_a_disappeared_process_instead_of_claiming_success() {
+        let cache = TestCache::new();
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        publish_fake_metadata(&cache, 47319, child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let error = terminate_hung_server(&cache.0, 47319)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("No such process"), "{error}");
     }
 }

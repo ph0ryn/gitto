@@ -6,6 +6,22 @@ import type { ReactNode } from "react";
 
 type SessionState = "connecting" | "connected" | "reconnecting" | "closed";
 
+/** Payload of `event: change` from `GET /r/{id}/api/events`. */
+export interface RepositoryEvents {
+  /** Fingerprint of the repository's Git metadata, or null until the first change. */
+  version: string | null;
+}
+
+const RepositoryEventsContext = createContext<RepositoryEvents>({ version: null });
+
+/**
+ * The latest `event: change` version pushed over the repository event stream.
+ * Re-run data loads when it changes instead of polling.
+ */
+export function useRepositoryChangeVersion(): string | null {
+  return useContext(RepositoryEventsContext).version;
+}
+
 const RepositoryCloseContext = createContext<ReactNode>(null);
 
 export function RepositoryCloseButton() {
@@ -29,6 +45,7 @@ export default function RepositorySession({ children }: { children: ReactNode })
   const [state, setState] = useState<SessionState>(() =>
     wasClosed(closeKey) ? "closed" : "connecting",
   );
+  const [version, setVersion] = useState<string | null>(null);
   const [notificationFailed, setNotificationFailed] = useState(false);
   const [closing, setClosing] = useState(false);
   const [closeError, setCloseError] = useState<string | null>(null);
@@ -37,42 +54,34 @@ export default function RepositorySession({ children }: { children: ReactNode })
 
   useEffect(() => {
     if (!base || closed) return;
-    let disposed = false;
-    let pending: AbortController | null = null;
-    let timeout: ReturnType<typeof setTimeout>;
-    async function heartbeat() {
+    const source = new EventSource(`${base}/api/events`);
+    source.addEventListener("open", () => {
+      setState((current) => (current === "closed" ? current : "connected"));
+    });
+    source.addEventListener("change", (event) => {
+      try {
+        const payload = JSON.parse((event as MessageEvent).data) as { version?: string };
+        if (typeof payload.version === "string") setVersion(payload.version);
+      } catch {
+        // A malformed event never justifies unmounting the repository view.
+      }
+    });
+    source.addEventListener("closed", () => setState("closed"));
+    source.onerror = () => {
       if (wasClosed(closeKey)) {
         setState("closed");
         return;
       }
-      if (pending) return;
-      const controller = new AbortController();
-      pending = controller;
-      timeout = setTimeout(() => controller.abort(), 5000);
-      try {
-        await postApi("/api/heartbeat", controller.signal);
-        if (!disposed) setState((current) => (current === "closed" ? current : "connected"));
-      } catch (reason) {
-        if (!disposed) {
-          setState((current) =>
-            current === "closed" || (reason instanceof ApiError && reason.status === 404)
-              ? "closed"
-              : "reconnecting",
-          );
-        }
-      } finally {
-        clearTimeout(timeout);
-        pending = null;
+      if (source.readyState === EventSource.CLOSED) {
+        // The server answered and refused the stream permanently: the registration
+        // is gone (or the server is stopping), so this tab is closed too.
+        setState("closed");
+      } else {
+        // EventSource keeps retrying on its own; keep the view mounted meanwhile.
+        setState((current) => (current === "closed" ? current : "reconnecting"));
       }
-    }
-    void heartbeat();
-    const timer = setInterval(() => void heartbeat(), 2000);
-    return () => {
-      disposed = true;
-      clearInterval(timer);
-      clearTimeout(timeout);
-      pending?.abort();
     };
+    return () => source.close();
   }, [base, closeKey, closed]);
 
   useEffect(() => {
@@ -125,7 +134,13 @@ export default function RepositorySession({ children }: { children: ReactNode })
     }
   }
 
-  if (!base) return children;
+  if (!base) {
+    return (
+      <RepositoryEventsContext.Provider value={{ version }}>
+        {children}
+      </RepositoryEventsContext.Provider>
+    );
+  }
 
   if (closed) {
     return (
@@ -143,50 +158,49 @@ export default function RepositorySession({ children }: { children: ReactNode })
     );
   }
 
-  if (state !== "connected") {
-    return (
-      <main className="app-state" role="status">
-        <strong>{state === "connecting" ? "Connecting…" : "Reconnecting…"}</strong>
-        <p>
-          {state === "connecting"
-            ? "Connecting to the repository server."
-            : "Keep this tab open to retry. If the server has stopped, run gitto for this repository to restart it."}
-        </p>
-      </main>
-    );
-  }
-
+  // The repository view stays mounted through reconnecting periods so tree expansion,
+  // scroll position, and viewer state survive brief disconnects.
   return (
-    <div className="repository-session">
-      {closeError && (
-        <p className="session-error" role="alert">
-          {closeError}
-        </p>
-      )}
-      <RepositoryCloseContext.Provider
-        value={
-          <button
-            className="icon-button repository-close-button"
-            aria-label="Close repository"
-            title="Close repository"
-            onClick={() => void closeRepository()}
-            disabled={closing}
-          >
-            <svg
-              className="ui-icon"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              aria-hidden="true"
+    <RepositoryEventsContext.Provider value={{ version }}>
+      <div className="repository-session">
+        {closeError && (
+          <p className="session-error" role="alert">
+            {closeError}
+          </p>
+        )}
+        {state !== "connected" && (
+          <p className="session-status" role="status">
+            <strong>{state === "connecting" ? "Connecting…" : "Reconnecting…"}</strong>{" "}
+            {state === "connecting"
+              ? "Connecting to the repository server."
+              : "Keep this tab open; the connection resumes automatically. If the server has stopped, run gitto for this repository to restart it."}
+          </p>
+        )}
+        <RepositoryCloseContext.Provider
+          value={
+            <button
+              className="icon-button repository-close-button"
+              aria-label="Close repository"
+              title="Close repository"
+              onClick={() => void closeRepository()}
+              disabled={closing}
             >
-              <path d="m7 7 10 10M7 17 17 7" />
-            </svg>
-          </button>
-        }
-      >
-        {children}
-      </RepositoryCloseContext.Provider>
-    </div>
+              <svg
+                className="ui-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                aria-hidden="true"
+              >
+                <path d="m7 7 10 10M7 17 17 7" />
+              </svg>
+            </button>
+          }
+        >
+          {children}
+        </RepositoryCloseContext.Provider>
+      </div>
+    </RepositoryEventsContext.Provider>
   );
 }

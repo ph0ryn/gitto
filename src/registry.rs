@@ -7,6 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::protocol;
+
 pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const IDLE_GRACE: Duration = Duration::from_secs(60 * 60);
 
@@ -49,6 +51,7 @@ pub struct Registry {
     file: PathBuf,
     entries: Vec<CachedRegistration>,
     sessions: HashMap<String, Instant>,
+    connections: HashMap<String, usize>,
     startup: Option<Instant>,
 }
 
@@ -84,6 +87,7 @@ impl Registry {
             file,
             entries,
             sessions: HashMap::new(),
+            connections: HashMap::new(),
             startup: Some(now),
         })
     }
@@ -120,6 +124,27 @@ impl Registry {
         })
     }
 
+    /// An open event stream keeps its session active without heartbeats. Call once per
+    /// accepted stream; pair with [`Registry::close_session`] exactly once.
+    pub fn open_session(&mut self, id: &str, now: Instant) -> Result<(), Error> {
+        if !self.entries.iter().any(|entry| entry.id == id) {
+            return Err(Error::NotFound);
+        }
+        *self.connections.entry(id.to_owned()).or_default() += 1;
+        self.sessions.insert(id.to_owned(), now);
+        self.startup = None;
+        Ok(())
+    }
+
+    pub fn close_session(&mut self, id: &str) {
+        if let Some(connections) = self.connections.get_mut(id) {
+            *connections = connections.saturating_sub(1);
+            if *connections == 0 {
+                self.connections.remove(id);
+            }
+        }
+    }
+
     pub fn heartbeat(&mut self, id: &str, now: Instant) -> Result<(), Error> {
         if !self.entries.iter().any(|entry| entry.id == id) {
             return Err(Error::NotFound);
@@ -140,6 +165,7 @@ impl Registry {
         self.persist(&entries)?;
         self.entries = entries;
         self.sessions.remove(id);
+        self.connections.remove(id);
         Ok(())
     }
 
@@ -157,10 +183,11 @@ impl Registry {
             .map(|entry| Registration {
                 id: entry.id.clone(),
                 path: entry.path.clone(),
-                status: if self
-                    .sessions
-                    .get(&entry.id)
-                    .is_some_and(|last_seen| now < *last_seen + HEARTBEAT_TIMEOUT)
+                status: if self.connections.contains_key(&entry.id)
+                    || self
+                        .sessions
+                        .get(&entry.id)
+                        .is_some_and(|last_seen| now < *last_seen + HEARTBEAT_TIMEOUT)
                 {
                     RegistrationStatus::Active
                 } else {
@@ -175,6 +202,10 @@ impl Registry {
             .startup
             .is_some_and(|started| now < started + HEARTBEAT_TIMEOUT)
         {
+            return false;
+        }
+        // An open event stream keeps its repository alive without heartbeats.
+        if !self.connections.is_empty() {
             return false;
         }
         // Implicit grace starts at the heartbeat deadline, not when it is observed.
@@ -216,7 +247,9 @@ impl Registry {
             fs::rename(&temporary, &self.file)
         })();
         if let Err(error) = result {
-            fs::remove_file(&temporary)?;
+            // Report the primary error; a leftover temporary file is harmless and must
+            // not mask it.
+            let _ = fs::remove_file(&temporary);
             return Err(error.into());
         }
         Ok(())
@@ -224,15 +257,7 @@ impl Registry {
 }
 
 fn random_id() -> Result<String, Error> {
-    let mut bytes = [0_u8; 16];
-    getrandom::fill(&mut bytes).map_err(Error::Random)?;
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut id = String::with_capacity(32);
-    for byte in bytes {
-        id.push(HEX[(byte >> 4) as usize] as char);
-        id.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    Ok(id)
+    protocol::random_hex(16).map_err(Error::Random)
 }
 
 #[cfg(test)]
@@ -484,6 +509,58 @@ mod tests {
         loaded.close(&first.id).unwrap();
         assert_eq!(loaded.list(now)[0].id, second.id);
         assert!(loaded.should_shutdown(now));
+    }
+
+    #[test]
+    fn open_event_stream_keeps_the_session_active_without_heartbeats() {
+        let directory = TestDirectory::new();
+        let now = Instant::now();
+        let mut registry = Registry::load(directory.file(), now).unwrap();
+        let registration = registry.register(directory.repository("one"), now).unwrap();
+        let opened = now + Duration::from_secs(10);
+        assert!(matches!(
+            registry.open_session("unknown", opened),
+            Err(Error::NotFound)
+        ));
+        registry.open_session(&registration.id, opened).unwrap();
+        assert_eq!(
+            registry.list(opened + HEARTBEAT_TIMEOUT)[0].status,
+            RegistrationStatus::Active
+        );
+        assert!(!registry.should_shutdown(opened + HEARTBEAT_TIMEOUT + IDLE_GRACE));
+        // After the stream ends, the ordinary heartbeat timeout and idle grace apply.
+        registry.close_session(&registration.id);
+        assert_eq!(
+            registry.list(opened + HEARTBEAT_TIMEOUT)[0].status,
+            RegistrationStatus::Inactive
+        );
+        assert!(registry.should_shutdown(opened + HEARTBEAT_TIMEOUT + IDLE_GRACE));
+        registry.close_session(&registration.id);
+    }
+
+    #[test]
+    fn stream_connections_are_refcounted_per_tab() {
+        let directory = TestDirectory::new();
+        let now = Instant::now();
+        let mut registry = Registry::load(directory.file(), now).unwrap();
+        let registration = registry.register(directory.repository("one"), now).unwrap();
+        registry.open_session(&registration.id, now).unwrap();
+        registry.open_session(&registration.id, now).unwrap();
+        registry.close_session(&registration.id);
+        assert_eq!(
+            registry.list(now + HEARTBEAT_TIMEOUT)[0].status,
+            RegistrationStatus::Active
+        );
+        registry.close_session(&registration.id);
+        assert_eq!(
+            registry.list(now + HEARTBEAT_TIMEOUT)[0].status,
+            RegistrationStatus::Inactive
+        );
+        registry.close_session(&registration.id);
+        assert_eq!(
+            registry.list(now + HEARTBEAT_TIMEOUT)[0].status,
+            RegistrationStatus::Inactive
+        );
     }
 
     #[test]
