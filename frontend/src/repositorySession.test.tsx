@@ -116,14 +116,13 @@ afterEach(() => {
 });
 
 describe("Repository session", () => {
-  it("connects to /api/events once and mounts the repository without heartbeat polling", async () => {
+  it("connects to /api/events once and mounts the repository without polling", async () => {
     stubEventSource();
     const fetchMock = installFetch();
     await mount();
     expect(instances).toHaveLength(1);
     expect(instances[0].url).toBe(`${base}/api/events`);
     expect(instances[0].readyState).toBe(FakeEventSource.CONNECTING);
-    expect(fetchMock.mock.calls.some(([url]) => url === `${base}/api/heartbeat`)).toBe(false);
     expect(
       fetchMock.mock.calls.every(
         ([url]) => typeof url === "string" && url.startsWith(`${base}/api/`),
@@ -171,7 +170,7 @@ describe("Repository session", () => {
 
   it("shows a reconnecting banner without unmounting the repository view", async () => {
     stubEventSource();
-    const fetchMock = installFetch();
+    installFetch();
     await mount();
     await act(async () => instances[0].open());
     await click("README.md");
@@ -193,7 +192,6 @@ describe("Repository session", () => {
     await act(async () => instances[0].open());
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "README.md" })).toBeVisible();
-    expect(fetchMock.mock.calls.some(([url]) => url === `${base}/api/heartbeat`)).toBe(false);
   });
 
   it("keeps reconnecting through repeated failures without reloading the view", async () => {
@@ -480,7 +478,7 @@ describe("Repository session", () => {
     expect(screen.queryByRole("button", { name: "Close repository" })).not.toBeInTheDocument();
     expect(
       fetchMock.mock.calls.some(
-        ([url]) => typeof url === "string" && /\/(heartbeat|events|close)$/.test(url),
+        ([url]) => typeof url === "string" && /\/(events|close)$/.test(url),
       ),
     ).toBe(false);
   });

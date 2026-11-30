@@ -1,7 +1,7 @@
 import { cleanup } from "@testing-library/react";
 import { afterEach, vi } from "vite-plus/test";
 
-import type { TreeEntry } from "./fileTree";
+import type { TreeEntry } from "./types";
 
 export const repo = {
   appVersion: "9.8.7",

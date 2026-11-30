@@ -1,4 +1,3 @@
-import type { ChangeEntry } from "./changeTree";
 import type { LineChange } from "./diffLines";
 
 export type Branch = { name: string; revision: string };
@@ -19,11 +18,34 @@ export type Commit = {
   time: number;
   parents: string[];
 };
+export type TreeEntry = {
+  name: string;
+  path: string;
+  kind: "tree" | "blob" | "symlink" | "submodule";
+  size: number | null;
+  local?: boolean;
+};
+export type DiffStats = { additions: number; deletions: number; binary: boolean };
+export type DiffFile = DiffStats & {
+  path: string;
+  oldPath: string | null;
+  status: string;
+  tooLarge: boolean;
+};
+export type DiffView = { patch: string; files: DiffFile[]; truncated: boolean };
+export type ChangeSource = "staged" | "unstaged" | "untracked" | "commit";
+export type ChangeEntry = {
+  path: string;
+  oldPath: string | null;
+  status: string;
+  source: ChangeSource;
+  stats?: DiffStats;
+};
 export type StatusEntry = {
   path: string;
   oldPath: string | null;
   status: string;
-  stats?: ChangeEntry["stats"];
+  stats?: DiffStats;
 };
 export type Status = {
   staged: StatusEntry[];
@@ -40,4 +62,3 @@ export type FileView = {
   changesTruncated?: boolean;
   removed?: boolean;
 };
-export type ChangeSource = ChangeEntry["source"];

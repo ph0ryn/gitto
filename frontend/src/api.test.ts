@@ -41,8 +41,8 @@ describe("Repository API", () => {
     const fetchMock = vi
       .spyOn(globalThis, "fetch")
       .mockImplementation(async () => Response.json({}));
-    await expect(postApi("/api/heartbeat")).resolves.toEqual({});
-    expect(fetchMock).toHaveBeenCalledWith(`${base}/api/heartbeat`, {
+    await expect(postApi("/api/close")).resolves.toEqual({});
+    expect(fetchMock).toHaveBeenCalledWith(`${base}/api/close`, {
       method: "POST",
       headers: { "X-Gitto-Request": "1" },
     });

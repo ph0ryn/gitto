@@ -3,13 +3,7 @@ import { memo } from "react";
 import EntryIcon from "./entryIcon";
 import { TreeChevron } from "./fileTree";
 
-export type ChangeEntry = {
-  path: string;
-  oldPath: string | null;
-  status: string;
-  source: "staged" | "unstaged" | "untracked" | "commit";
-  stats?: { additions: number; deletions: number; binary: boolean };
-};
+import type { ChangeEntry } from "./types";
 
 export type ChangeNode =
   | { name: string; path: string; children: ChangeNode[] }

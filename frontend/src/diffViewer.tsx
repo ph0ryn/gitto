@@ -3,16 +3,7 @@ import { useRef, type CSSProperties } from "react";
 import { highlightCode, MAX_HIGHLIGHT_BYTES } from "./codeViewer";
 import { parseDiff, type DiffLine } from "./diffLines";
 
-export type DiffFile = {
-  path: string;
-  oldPath: string | null;
-  status: string;
-  additions: number;
-  deletions: number;
-  binary: boolean;
-  tooLarge: boolean;
-};
-export type DiffView = { patch: string; files: DiffFile[]; truncated: boolean };
+import type { DiffView } from "./types";
 
 // shortcut: render at most 1,000 source lines, revisit when the diff rows are virtualized.
 const MAX_DIFF_LINES = 1000;

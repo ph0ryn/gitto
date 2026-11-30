@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
 
 import App from "./app";
 import { installFetch, registerCleanup, commits, repo, response } from "./appTestSetup";
@@ -29,7 +29,6 @@ describe("App history", () => {
   });
 
   it("refreshes every loaded history page without resetting pagination", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const history = Array.from({ length: 75 }, (_, index) => ({
       ...commits.commits[0],
       id: `commit-${index}`,
@@ -65,9 +64,9 @@ describe("App history", () => {
     history.unshift({ ...commits.commits[0], id: "new-commit", summary: "New commit" });
     fetchMock.mockClear();
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000);
+      fireEvent(window, new Event("focus"));
     });
-    expect(within(pane).getAllByRole("button")).toHaveLength(76);
+    await waitFor(() => expect(within(pane).getAllByRole("button")).toHaveLength(76));
     expect(within(heading).getByText("76")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /New commit/ })).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith(

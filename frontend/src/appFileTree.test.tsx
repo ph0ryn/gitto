@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
 
 import App from "./app";
 import {
@@ -84,7 +84,6 @@ describe("App file tree", () => {
   });
 
   it("refreshes untracked files inside an expanded folder without collapsing it", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const statusData: TestStatus = { ...status, untracked: [] };
     const fetchMock = installFetch({
       statusData,
@@ -104,9 +103,11 @@ describe("App file tree", () => {
     expect(within(files).getByRole("button", { name: "main.ts" })).toBeVisible();
     statusData.untracked = [{ path: "src/new.ts", oldPath: null, status: "untracked" }];
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000);
+      fireEvent(window, new Event("focus"));
     });
-    expect(within(files).getByRole("button", { name: "new.ts" })).toBeVisible();
+    await waitFor(() =>
+      expect(within(files).getByRole("button", { name: "new.ts" })).toBeVisible(),
+    );
     expect(folder).toHaveAttribute("aria-expanded", "true");
     expect(
       fetchMock.mock.calls.filter(([url]) => url === "/api/tree?revision=HEAD&path=src"),
@@ -117,10 +118,15 @@ describe("App file tree", () => {
     ];
     statusData.untracked = [];
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000);
+      fireEvent(window, new Event("focus"));
     });
+    await waitFor(() =>
+      expect(within(files).getByRole("button", { name: "new.ts" })).toHaveAttribute(
+        "data-change",
+        "added",
+      ),
+    );
     const added = within(files).getByRole("button", { name: "new.ts" });
-    expect(added).toHaveAttribute("data-change", "added");
     await act(async () => {
       fireEvent.click(added);
     });

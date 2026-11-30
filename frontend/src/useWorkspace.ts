@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { api } from "./api";
-import { buildChangeTree, buildChangeDecorations, changeKey, type ChangeEntry } from "./changeTree";
+import { buildChangeTree, buildChangeDecorations, changeKey } from "./changeTree";
 import { mergeLocalEntries } from "./fileTree";
 import { useSearch } from "./useSearch";
 import { readViewLocation, writeViewLocation } from "./viewLocation";
@@ -14,14 +14,22 @@ import {
   loadStatus,
   localFilePaths,
 } from "./workspaceData";
-import { useWorkspacePolling, type PollControllers } from "./workspacePolling";
+import { useWorkspaceRefresh, type RefreshControllers } from "./workspaceRefresh";
 
-import type { DiffView } from "./diffViewer";
-import type { TreeEntry } from "./fileTree";
-import type { ChangeSource, Commit, FileView, Repo, Status, StatusEntry } from "./types";
+import type {
+  ChangeEntry,
+  ChangeSource,
+  Commit,
+  DiffView,
+  FileView,
+  Repo,
+  Status,
+  StatusEntry,
+  TreeEntry,
+} from "./types";
 
-// Polling stays off in the static demo, where the snapshot never changes.
-const pollingEnabled = import.meta.env.MODE !== "demo";
+// Repository events stay unused in the static demo, where the snapshot never changes.
+const refreshEnabled = import.meta.env.MODE !== "demo";
 const COMMIT_ID = /^[0-9a-f]{7,40}$/i;
 
 function isCommitId(value: string | null | undefined): value is string {
@@ -95,8 +103,8 @@ export function useWorkspace() {
 
   const navigation = useRef<AbortController | null>(null);
   const preview = useRef<AbortController | null>(null);
-  const pollControllers = useRef<PollControllers>({ workspace: null, preview: null });
-  const pollErrors = useRef<{ workspace: string | null; preview: string | null }>({
+  const refreshControllers = useRef<RefreshControllers>({ workspace: null, preview: null });
+  const refreshErrors = useRef<{ workspace: string | null; preview: string | null }>({
     workspace: null,
     preview: null,
   });
@@ -121,8 +129,8 @@ export function useWorkspace() {
   function cancelAll() {
     cancelPreview();
     navigation.current?.abort();
-    pollControllers.current.workspace?.abort();
-    pollControllers.current.preview?.abort();
+    refreshControllers.current.workspace?.abort();
+    refreshControllers.current.preview?.abort();
   }
 
   function startNavigation() {
@@ -143,8 +151,8 @@ export function useWorkspace() {
     return controller.signal;
   }
 
-  const resetPollErrors = useCallback(() => {
-    pollErrors.current = { workspace: null, preview: null };
+  const resetRefreshErrors = useCallback(() => {
+    refreshErrors.current = { workspace: null, preview: null };
   }, []);
 
   const loadWorkspace = useCallback(async () => {
@@ -302,14 +310,14 @@ export function useWorkspace() {
           );
         }
         setRefreshVersion((current) => current + 1);
-        pollErrors.current.workspace = null;
-        setError(pollErrors.current.preview);
+        refreshErrors.current.workspace = null;
+        setError(refreshErrors.current.preview);
         return { repo: repoData, status: statusData };
       } catch (reason) {
         if (!signal.aborted) {
-          pollErrors.current.workspace =
+          refreshErrors.current.workspace =
             reason instanceof Error ? reason.message : "Could not refresh the repository.";
-          setError(pollErrors.current.workspace);
+          setError(refreshErrors.current.workspace);
         }
         return null;
       }
@@ -336,29 +344,29 @@ export function useWorkspace() {
           if (signal.aborted) return;
           setDiffView(data);
         }
-        pollErrors.current.preview = null;
-        setError(pollErrors.current.workspace);
+        refreshErrors.current.preview = null;
+        setError(refreshErrors.current.workspace);
       } catch (reason) {
         if (!signal.aborted) {
-          pollErrors.current.preview =
+          refreshErrors.current.preview =
             reason instanceof Error ? reason.message : "Could not refresh the preview.";
-          setError(pollErrors.current.workspace ?? pollErrors.current.preview);
+          setError(refreshErrors.current.workspace ?? refreshErrors.current.preview);
         }
       }
     },
     [openFilePath, fileEntry, selectedChange, selectedPath, revision],
   );
 
-  useWorkspacePolling({
-    enabled: pollingEnabled,
+  useWorkspaceRefresh({
+    enabled: refreshEnabled,
     ready: Boolean(repo) && !loading && !busy && !previewLoading,
     selectedCommit,
     openFilePath,
     selectedChange,
     refresh: refreshWorkspace,
     refreshPreview,
-    controllers: pollControllers,
-    resetErrors: resetPollErrors,
+    controllers: refreshControllers,
+    resetErrors: resetRefreshErrors,
   });
 
   useEffect(() => {

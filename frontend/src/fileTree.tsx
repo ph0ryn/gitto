@@ -2,13 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import EntryIcon from "./entryIcon";
 
-export type TreeEntry = {
-  name: string;
-  path: string;
-  kind: "tree" | "blob" | "symlink" | "submodule";
-  size: number | null;
-  local?: boolean;
-};
+import type { TreeEntry } from "./types";
 
 export function mergeLocalEntries(entries: TreeEntry[], paths: string[], parentPath = "") {
   const merged = new Map(entries.map((entry) => [entry.path, entry]));

@@ -1,10 +1,8 @@
 import { api } from "./api";
 import { lineChanges } from "./diffLines";
-import { mergeLocalEntries, type TreeEntry } from "./fileTree";
+import { mergeLocalEntries } from "./fileTree";
 
-import type { ChangeEntry } from "./changeTree";
-import type { DiffView } from "./diffViewer";
-import type { FileView, Repo, Status } from "./types";
+import type { ChangeEntry, DiffView, FileView, Repo, Status, TreeEntry } from "./types";
 
 export const EMPTY_STATUS: Status = {
   staged: [],

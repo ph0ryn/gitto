@@ -1,9 +1,7 @@
 import packageJson from "../package.json";
 
-import type { DiffView } from "./diffViewer";
-import type { TreeEntry } from "./fileTree";
 import type { SearchResult } from "./searchResults";
-import type { Commit, FileView, Repo, Status, StatusEntry } from "./types";
+import type { Commit, DiffView, FileView, Repo, Status, StatusEntry, TreeEntry } from "./types";
 
 type Snapshot = Record<string, string>;
 const initialId = "a10c001000000000000000000000000000000000";

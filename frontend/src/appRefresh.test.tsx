@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import App from "./app";
@@ -13,13 +13,19 @@ import {
 } from "./appTestSetup";
 import RepositorySession from "./repositorySession";
 
-import type { TreeEntry } from "./fileTree";
+import type { TreeEntry } from "./types";
 
-describe("App polling", () => {
+/** Focus is the workspace refresh trigger that needs no repository event stream. */
+async function refreshOnFocus() {
+  await act(async () => {
+    fireEvent(window, new Event("focus"));
+  });
+}
+
+describe("App refresh", () => {
   registerCleanup();
 
-  it("does not restore a closed file when a polling preview finishes in the same update", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  it("does not restore a closed file when a refresh preview finishes in the same update", async () => {
     const fetchMock = installFetch();
     await act(async () => {
       render(<App />);
@@ -37,9 +43,15 @@ describe("App polling", () => {
         ? pendingDiff
         : originalFetch(input, init),
     );
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000);
-    });
+    fetchMock.mockClear();
+    await refreshOnFocus();
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(
+          ([url]) => typeof url === "string" && url.startsWith("/api/diff?source=worktree"),
+        ),
+      ).toBe(true),
+    );
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Close view" }));
       resolveDiff(await response({ patch: "", files: [], truncated: false }));
@@ -50,7 +62,6 @@ describe("App polling", () => {
   });
 
   it("automatically updates history, branches, changes, files, and the open file", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const options = {
       repoData: structuredClone(repo),
       commitData: structuredClone(commits),
@@ -86,11 +97,11 @@ describe("App polling", () => {
     options.fileContent = "after\n";
     options.trees[""].push({ name: "new.txt", path: "new.txt", kind: "blob", size: 3 });
     options.trees.src.push({ name: "next.ts", path: "src/next.ts", kind: "blob", size: 3 });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000);
-    });
+    await refreshOnFocus();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /New commit/ })).toBeInTheDocument(),
+    );
 
-    expect(screen.getByRole("button", { name: /New commit/ })).toBeInTheDocument();
     expect(screen.getByLabelText("Branch")).toHaveValue("refs/heads/feature");
     expect(
       screen.getByRole("button", { name: "src/main.ts diff (Unstaged · modified)" }),
@@ -102,11 +113,12 @@ describe("App polling", () => {
       "true",
     );
     expect(within(files).getByRole("button", { name: "main.ts" })).toHaveClass("is-selected");
-    expect(document.querySelector(".code-view code")).toHaveTextContent("after");
+    await waitFor(() =>
+      expect(document.querySelector(".code-view code")).toHaveTextContent("after"),
+    );
   });
 
   it("automatically refreshes the selected working diff without clearing its selection", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const options = {
       diffData: {
         patch:
@@ -134,17 +146,17 @@ describe("App polling", () => {
       fireEvent.click(change);
     });
     options.diffData.patch = options.diffData.patch.replace("+before", "+after");
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000);
-    });
-    expect(screen.getByRole("table", { name: "main.ts diff" })).toHaveTextContent("after");
+    await refreshOnFocus();
+    await waitFor(() =>
+      expect(screen.getByRole("table", { name: "main.ts diff" })).toHaveTextContent("after"),
+    );
     expect(change).toHaveAttribute("aria-pressed", "true");
   });
 
   it("pauses while hidden, refreshes on return and focus, and stops after unmount", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
     const fetchMock = installFetch();
+    const repoCalls = () => fetchMock.mock.calls.filter(([url]) => url === "/api/repo");
     let unmount!: () => void;
     await act(async () => {
       unmount = render(<App />).unmount;
@@ -154,34 +166,26 @@ describe("App polling", () => {
     await act(async () => {
       fireEvent(document, new Event("visibilitychange"));
     });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(10000);
-    });
+    await refreshOnFocus();
     expect(fetchMock).not.toHaveBeenCalled();
 
     hidden.mockReturnValue(false);
     await act(async () => {
       fireEvent(document, new Event("visibilitychange"));
     });
-    expect(fetchMock.mock.calls.filter(([url]) => url === "/api/repo")).toHaveLength(1);
-    await act(async () => {
-      fireEvent(window, new Event("focus"));
-    });
-    expect(fetchMock.mock.calls.filter(([url]) => url === "/api/repo")).toHaveLength(2);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000);
-    });
-    expect(fetchMock.mock.calls.filter(([url]) => url === "/api/repo")).toHaveLength(3);
+    await waitFor(() => expect(repoCalls()).toHaveLength(1));
+    await refreshOnFocus();
+    await waitFor(() => expect(repoCalls()).toHaveLength(2));
     unmount();
     fetchMock.mockClear();
+    await refreshOnFocus();
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(10000);
+      fireEvent(document, new Event("visibilitychange"));
     });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("does not overlap slow refreshes or apply them after the user selects a commit", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const fetchMock = installFetch();
     await act(async () => {
       render(<App />);
@@ -192,9 +196,8 @@ describe("App polling", () => {
     });
     fetchMock.mockClear();
     fetchMock.mockImplementationOnce(() => pending);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(6000);
-    });
+    await refreshOnFocus();
+    await refreshOnFocus();
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const signal = fetchMock.mock.calls[0][1]?.signal;
     await act(async () => {
@@ -213,7 +216,6 @@ describe("App polling", () => {
   });
 
   it("keeps the preview through a refresh failure and retries automatically", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const fetchMock = installFetch();
     await act(async () => {
       render(<App />);
@@ -222,20 +224,17 @@ describe("App polling", () => {
       fireEvent.click(screen.getByRole("button", { name: "README.md" }));
     });
     fetchMock.mockImplementationOnce(() => response({ error: "Temporarily unavailable" }, 500));
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000);
-    });
-    expect(screen.getByRole("alert")).toHaveTextContent("Temporarily unavailable");
+    await refreshOnFocus();
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("Temporarily unavailable"),
+    );
     expect(screen.getByText("# gitto")).toBeInTheDocument();
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000);
-    });
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await refreshOnFocus();
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
     expect(screen.getByText("# gitto")).toBeInTheDocument();
   });
 
   it("updates the workspace even when the open file is no longer available", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const options = { commitData: structuredClone(commits) };
     const fetchMock = installFetch(options);
     await act(async () => {
@@ -255,16 +254,13 @@ describe("App polling", () => {
       id: "def123456789",
       summary: "New commit",
     });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000);
-    });
-    expect(screen.getByRole("alert")).toHaveTextContent("File was removed");
+    await refreshOnFocus();
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("File was removed"));
     expect(screen.getByRole("button", { name: /New commit/ })).toBeInTheDocument();
     expect(screen.getByText("# gitto")).toBeInTheDocument();
   });
 
   it("keeps updating the workspace while a preview refresh is pending", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const options = { commitData: structuredClone(commits) };
     const fetchMock = installFetch(options);
     await act(async () => {
@@ -289,19 +285,16 @@ describe("App polling", () => {
       id: "def123456789",
       summary: "New commit",
     });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000);
-    });
-    expect(screen.getByRole("button", { name: /New commit/ })).toBeInTheDocument();
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(4000);
-    });
-    expect(fetchMock.mock.calls.filter(([url]) => url === "/api/repo")).toHaveLength(3);
-    expect(
-      fetchMock.mock.calls.filter(
-        ([url]) => typeof url === "string" && url.startsWith("/api/file"),
-      ),
-    ).toHaveLength(1);
+    await refreshOnFocus();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /New commit/ })).toBeInTheDocument(),
+    );
+    await refreshOnFocus();
+    expect(fetchMock.mock.calls.filter(([url]) => url === "/api/repo")).toHaveLength(2);
+    const fileCalls = fetchMock.mock.calls.filter(
+      ([url]) => typeof url === "string" && url.startsWith("/api/file"),
+    );
+    expect(fileCalls).toHaveLength(1);
     await act(async () => {
       resolveFile(
         await response({ path: "README.md", kind: "text", content: "Updated preview\n", size: 16 }),
@@ -311,7 +304,6 @@ describe("App polling", () => {
   });
 
   it("keeps a historical commit selected while its branch history updates", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const options = { commitData: structuredClone(commits) };
     const fetchMock = installFetch(options);
     await act(async () => {
@@ -326,10 +318,10 @@ describe("App polling", () => {
       id: "def123456789",
       summary: "New commit",
     });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000);
-    });
-    expect(screen.getByRole("button", { name: /New commit/ })).toBeInTheDocument();
+    await refreshOnFocus();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /New commit/ })).toBeInTheDocument(),
+    );
     expect(screen.getByRole("button", { name: /最初のコミット/ })).toHaveAttribute(
       "aria-pressed",
       "true",
@@ -351,7 +343,6 @@ describe("App polling", () => {
   });
 
   it("uses HEAD after an open untracked file is committed and then staged for deletion", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const options = {
       statusData: {
         staged: [],
@@ -372,18 +363,15 @@ describe("App polling", () => {
     options.statusData.staged = [{ path: "notes.md", oldPath: null, status: "deleted" }];
     options.trees[""] = [{ name: "notes.md", path: "notes.md", kind: "blob", size: 7 }];
     fetchMock.mockClear();
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000);
-    });
+    await refreshOnFocus();
+    await waitFor(() => expect(screen.getByText("Removed from working tree")).toBeInTheDocument());
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/file?source=commit&revision=HEAD&path=notes.md",
       expect.anything(),
     );
-    expect(screen.getByText("Removed from working tree")).toBeInTheDocument();
   });
 
   it("keeps the preview when a refreshed status request fails", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const fetchMock = installFetch();
     await act(async () => {
       render(<App />);
@@ -400,14 +388,12 @@ describe("App polling", () => {
       }
       return originalFetch(input, init);
     });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000);
-    });
-    expect(screen.getByRole("alert")).toHaveTextContent("Status unavailable");
+    await refreshOnFocus();
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Status unavailable"));
     expect(screen.getByText("# gitto")).toBeInTheDocument();
   });
 
-  it("refreshes on SSE change events instead of 2-second polling inside a repository session", async () => {
+  it("refreshes on SSE change events instead of a timer inside a repository session", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const repoId = "a".repeat(32);
     window.history.replaceState(null, "", `/r/${repoId}/`);
@@ -450,7 +436,7 @@ describe("App polling", () => {
       });
       fetchMock.mockClear();
 
-      // Advancing time inside an SSE session must not trigger 2-second polling.
+      // Nothing in an SSE session refreshes on a timer.
       await act(async () => {
         await vi.advanceTimersByTimeAsync(10000);
       });

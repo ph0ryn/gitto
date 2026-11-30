@@ -2,7 +2,9 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
-import DiffViewer, { type DiffFile } from "./diffViewer";
+import DiffViewer from "./diffViewer";
+
+import type { DiffFile } from "./types";
 
 afterEach(cleanup);
 

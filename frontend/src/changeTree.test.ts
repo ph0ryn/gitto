@@ -1,12 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import {
-  buildChangeDecorations,
-  buildChangeTree,
-  changeDecoration,
-  changeKey,
-  type ChangeEntry,
-} from "./changeTree";
+import { buildChangeDecorations, buildChangeTree, changeDecoration, changeKey } from "./changeTree";
+
+import type { ChangeEntry } from "./types";
 
 function entry(path: string, source: ChangeEntry["source"] = "unstaged"): ChangeEntry {
   return { path, source, oldPath: null, status: "modified" };

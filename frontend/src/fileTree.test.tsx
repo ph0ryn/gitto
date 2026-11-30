@@ -4,8 +4,10 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-import FileTree, { type TreeEntry } from "./fileTree";
+import FileTree from "./fileTree";
 import "./styles.css";
+
+import type { TreeEntry } from "./types";
 
 const folder: TreeEntry = { name: "src", path: "src", kind: "tree", size: null };
 

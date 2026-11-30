@@ -1,11 +1,11 @@
-import type { ChangeEntry } from "./changeTree";
+import type { ChangeSource } from "./types";
 
 export type ViewLocation = {
   revision: string;
   commit: string | null;
   view:
     | { kind: "file"; path: string }
-    | { kind: "diff"; source: ChangeEntry["source"]; path?: string }
+    | { kind: "diff"; source: ChangeSource; path?: string }
     | null;
 };
 

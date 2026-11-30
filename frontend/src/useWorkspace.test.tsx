@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
-import { act, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it } from "vite-plus/test";
 
 import App from "./app";
 import {
@@ -58,7 +58,6 @@ describe("useWorkspace history refresh", () => {
   it.each<HeadSource>(["repository", "tree"])(
     "keeps loaded history when the %s HEAD commit is unchanged",
     async (source) => {
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       const { fetchMock, options } = installHeadTracking(source);
       await act(async () => {
         render(<App />);
@@ -68,7 +67,7 @@ describe("useWorkspace history refresh", () => {
       options.statusData.unstaged.push({ path: "README.md", oldPath: null, status: "modified" });
       fetchMock.mockClear();
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(2000);
+        fireEvent(window, new Event("focus"));
       });
 
       expect(commitRequests(fetchMock)).toHaveLength(0);
@@ -82,7 +81,6 @@ describe("useWorkspace history refresh", () => {
   it.each<HeadSource>(["repository", "tree"])(
     "re-fetches history when the %s HEAD commit moves",
     async (source) => {
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       const { fetchMock, options, moveHead } = installHeadTracking(source);
       await act(async () => {
         render(<App />);
@@ -98,7 +96,7 @@ describe("useWorkspace history refresh", () => {
       });
       fetchMock.mockClear();
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(2000);
+        fireEvent(window, new Event("focus"));
       });
 
       expect(commitRequests(fetchMock)).toHaveLength(1);

@@ -332,17 +332,12 @@ describe("URL view state", () => {
       render(<App />);
       await user.click(await screen.findByRole("button", { name: "README.md" }));
       await screen.findByRole("heading", { name: "README.md" });
-      vi.useFakeTimers();
       await act(async () => {
         window.history.replaceState(null, "", `?${query}`);
         fireEvent(window, new PopStateEvent("popstate"));
       });
       expect(screen.getByText(message)).toBeVisible();
       expect(screen.queryByRole("heading", { name: "README.md" })).not.toBeInTheDocument();
-      const callsAfterFailure = fetchMock.mock.calls.length;
-      await act(async () => vi.advanceTimersByTimeAsync(4000));
-      expect(screen.getByText(message)).toBeVisible();
-      expect(fetchMock).toHaveBeenCalledTimes(callsAfterFailure);
       await act(async () => {
         window.history.replaceState(null, "", "?view=file&path=README.md");
         fireEvent(window, new PopStateEvent("popstate"));

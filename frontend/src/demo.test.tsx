@@ -7,9 +7,8 @@ import App from "./app";
 import { demoFetch } from "./demo";
 import { parseDiff } from "./diffLines";
 
-import type { DiffView } from "./diffViewer";
-import type { TreeEntry } from "./fileTree";
 import type { SearchResult } from "./searchResults";
+import type { DiffView, TreeEntry } from "./types";
 
 beforeEach(() => {
   vi.stubGlobal("fetch", demoFetch);

@@ -2,12 +2,10 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
-import ChangeTree, {
-  buildChangeDecorations,
-  buildChangeTree,
-  type ChangeEntry,
-} from "./changeTree";
+import ChangeTree, { buildChangeDecorations, buildChangeTree } from "./changeTree";
 import "./styles.css";
+
+import type { ChangeEntry } from "./types";
 
 afterEach(cleanup);
 

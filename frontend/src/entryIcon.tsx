@@ -2,7 +2,7 @@ import { Icon, type IconifyIcon } from "@iconify/react/offline";
 import { findFileIcon } from "find-file-icon/catppuccin";
 import { useEffect, useState } from "react";
 
-import type { TreeEntry } from "./fileTree";
+import type { TreeEntry } from "./types";
 
 type IconSet = (typeof import("@iconify-json/catppuccin"))["icons"];
 
