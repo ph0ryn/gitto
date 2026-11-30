@@ -1,9 +1,11 @@
-import { useEffect, type RefObject } from "react";
+import { useEffect, useRef, type RefObject } from "react";
+
+import { repositoryBasePath } from "./api";
+import { useRepositoryChangeVersion } from "./repositorySession";
 
 import type { Repo, Status } from "./types";
 
-// The 2-second workspace polling timer lives only in this hook. To switch to
-// SSE "change" events later, keep the refresh cycle and replace the timer.
+// Fallback polling interval when running outside a /r/<id>/ SSE session.
 const POLL_INTERVAL = 2000;
 
 export type PollControllers = {
@@ -32,10 +34,18 @@ export function useWorkspacePolling({
   controllers: RefObject<PollControllers>;
   resetErrors: () => void;
 }) {
+  const sseManaged = repositoryBasePath() !== null;
+  const changeVersion = useRepositoryChangeVersion();
+  const appliedVersion = useRef<string | null>(null);
+  const runRefresh = useRef<(() => Promise<void>) | null>(null);
+
   useEffect(() => {
-    if (!enabled || !ready) return;
+    if (!enabled || !ready) {
+      runRefresh.current = null;
+      return;
+    }
     resetErrors();
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let disposed = false;
 
     async function tick() {
@@ -54,24 +64,32 @@ export function useWorkspacePolling({
         }
       } finally {
         controllers.current.workspace = null;
-        if (!disposed) timer = setTimeout(() => void tick(), POLL_INTERVAL);
+        if (!disposed && !sseManaged) timer = setTimeout(() => void tick(), POLL_INTERVAL);
       }
     }
 
+    runRefresh.current = tick;
+
     function resume() {
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
       if (document.hidden) {
         controllers.current.workspace?.abort();
         controllers.current.preview?.abort();
       } else void tick();
     }
 
-    timer = setTimeout(() => void tick(), POLL_INTERVAL);
+    if (!sseManaged) {
+      timer = setTimeout(() => void tick(), POLL_INTERVAL);
+    } else if (changeVersion !== null && changeVersion !== appliedVersion.current) {
+      appliedVersion.current = changeVersion;
+      void tick();
+    }
     document.addEventListener("visibilitychange", resume);
     window.addEventListener("focus", resume);
     return () => {
       disposed = true;
-      clearTimeout(timer);
+      runRefresh.current = null;
+      if (timer !== undefined) clearTimeout(timer);
       controllers.current.workspace?.abort();
       controllers.current.preview?.abort();
       document.removeEventListener("visibilitychange", resume);
@@ -80,6 +98,7 @@ export function useWorkspacePolling({
   }, [
     enabled,
     ready,
+    sseManaged,
     selectedCommit,
     openFilePath,
     selectedChange,
@@ -88,4 +107,11 @@ export function useWorkspacePolling({
     controllers,
     resetErrors,
   ]);
+
+  useEffect(() => {
+    if (!enabled || !ready || !sseManaged) return;
+    if (changeVersion === null || changeVersion === appliedVersion.current) return;
+    appliedVersion.current = changeVersion;
+    void runRefresh.current?.();
+  }, [enabled, ready, sseManaged, changeVersion]);
 }

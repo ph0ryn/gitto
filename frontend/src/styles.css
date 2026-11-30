@@ -970,6 +970,16 @@ summary.tree-row::-webkit-details-marker {
   background: var(--sidebar);
   color: var(--danger);
 }
+.session-status {
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--sidebar);
+  color: var(--muted);
+  font-size: 12px;
+}
+.session-status strong {
+  color: var(--ink);
+}
 .app-state strong,
 .app-state h1 {
   color: var(--ink);

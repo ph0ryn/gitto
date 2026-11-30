@@ -11,6 +11,7 @@ import {
   response,
   type TestStatus,
 } from "./appTestSetup";
+import RepositorySession from "./repositorySession";
 
 import type { TreeEntry } from "./fileTree";
 
@@ -404,5 +405,74 @@ describe("App polling", () => {
     });
     expect(screen.getByRole("alert")).toHaveTextContent("Statistics unavailable");
     expect(screen.getByText("# gitto")).toBeInTheDocument();
+  });
+
+  it("refreshes on SSE change events instead of 2-second polling inside a repository session", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const repoId = "a".repeat(32);
+    window.history.replaceState(null, "", `/r/${repoId}/`);
+
+    const listeners = new Map<string, Set<(event: Event) => void>>();
+    class FakeEventSource {
+      static CLOSED = 2;
+      readyState = 1;
+      onerror: (() => void) | null = null;
+      addEventListener(type: string, cb: (event: Event) => void) {
+        const set = listeners.get(type) ?? new Set();
+        set.add(cb);
+        listeners.set(type, set);
+      }
+      close() {
+        this.readyState = FakeEventSource.CLOSED;
+      }
+    }
+    vi.stubGlobal("EventSource", FakeEventSource);
+
+    try {
+      const options = { commitData: structuredClone(commits) };
+      const fetchMock = installFetch(options);
+      const originalFetch = fetchMock.getMockImplementation()!;
+      const prefix = `/r/${repoId}`;
+      fetchMock.mockImplementation((input, init) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        return originalFetch(url.startsWith(prefix) ? url.slice(prefix.length) : input, init);
+      });
+      await act(async () => {
+        render(
+          <RepositorySession>
+            <App />
+          </RepositorySession>,
+        );
+      });
+      await act(async () => {
+        for (const cb of listeners.get("open") ?? []) cb(new Event("open"));
+      });
+      fetchMock.mockClear();
+
+      // Advancing time inside an SSE session must not trigger 2-second polling.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10000);
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // Pushing an SSE change event refreshes the workspace immediately.
+      options.commitData.commits.unshift({
+        ...commits.commits[0],
+        id: "sse123456789",
+        shortId: "sse1234",
+        summary: "SSE pushed commit",
+      });
+      await act(async () => {
+        const event = new MessageEvent("change", {
+          data: JSON.stringify({ version: "0123456789abcdef" }),
+        });
+        for (const cb of listeners.get("change") ?? []) cb(event);
+      });
+      expect(screen.getByRole("button", { name: /SSE pushed commit/ })).toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+      window.history.replaceState(null, "", "/");
+    }
   });
 });
