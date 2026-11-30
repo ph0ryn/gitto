@@ -291,8 +291,11 @@ describe("URL view state", () => {
     expect(screen.getByRole("combobox", { name: "Branch" })).toHaveValue("abc123456789");
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/commits?revision=refs%2Fheads%2Fother&offset=0&limit=50",
+      { signal: expect.anything() },
     );
-    expect(fetchMock).toHaveBeenCalledWith("/api/tree?revision=abc123456789&path=");
+    expect(fetchMock).toHaveBeenCalledWith("/api/tree?revision=abc123456789&path=", {
+      signal: expect.anything(),
+    });
 
     await user.click(screen.getByRole("button", { name: "Close view" }));
     expect(new URLSearchParams(window.location.search).has("view")).toBe(false);
@@ -1934,8 +1937,12 @@ describe("App", () => {
 
     await screen.findByRole("complementary", { name: "File tree" });
 
-    expect(fetchMock).toHaveBeenCalledWith("/api/commits?revision=HEAD&offset=0&limit=50");
-    expect(fetchMock).toHaveBeenCalledWith("/api/tree?revision=HEAD&path=");
+    expect(fetchMock).toHaveBeenCalledWith("/api/commits?revision=HEAD&offset=0&limit=50", {
+      signal: expect.anything(),
+    });
+    expect(fetchMock).toHaveBeenCalledWith("/api/tree?revision=HEAD&path=", {
+      signal: expect.anything(),
+    });
     expect(screen.getByLabelText("Branch")).toHaveValue("refs/heads/main");
   });
 
@@ -1996,7 +2003,9 @@ describe("App", () => {
 
     await waitFor(() => expect(document.querySelector(".diff-table")).not.toBeInTheDocument());
     expect(screen.getByLabelText("Branch")).toHaveValue("refs/heads/main");
-    expect(fetchMock).toHaveBeenCalledWith("/api/tree?revision=HEAD&path=");
+    expect(fetchMock).toHaveBeenCalledWith("/api/tree?revision=HEAD&path=", {
+      signal: expect.anything(),
+    });
   });
 
   it.each([
@@ -2051,8 +2060,12 @@ describe("App", () => {
       screen.getByRole("button", { name: "src/main.ts diff (Staged · modified)" }),
     ).toBeVisible();
     expect(screen.getByLabelText("Repository information")).toHaveTextContent("HEAD · abc1234");
-    expect(fetchMock).toHaveBeenCalledWith("/api/commits?revision=HEAD&offset=0&limit=50");
-    expect(fetchMock).toHaveBeenCalledWith("/api/tree?revision=HEAD&path=");
+    expect(fetchMock).toHaveBeenCalledWith("/api/commits?revision=HEAD&offset=0&limit=50", {
+      signal: expect.anything(),
+    });
+    expect(fetchMock).toHaveBeenCalledWith("/api/tree?revision=HEAD&path=", {
+      signal: expect.anything(),
+    });
   });
 
   it("disables Back to HEAD while loading and keeps it available if loading fails", async () => {
@@ -2134,6 +2147,7 @@ describe("App", () => {
     expect(within(changes).queryByRole("checkbox")).not.toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/diff?source=commit&revision=abc123456789&statsOnly=true",
+      { signal: expect.anything() },
     );
 
     await user.click(renamed);
