@@ -53,8 +53,15 @@ impl Git {
 
     pub async fn info(&self) -> Result<RepoInfo, Error> {
         let path = self.root.clone();
-        let bare = self.is_bare().await?;
-        let head = self.head_name().await?;
+        let ref_args = [
+            "for-each-ref",
+            "--format=%(refname)%00%(refname:short)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ];
+        let (bare, head, refs) =
+            tokio::try_join!(self.is_bare(), self.head_name(), self.capture(&ref_args))?;
         let name = path
             .file_name()
             .ok_or_else(|| Error::Unsupported("Repository has no directory name".into()))?
@@ -62,16 +69,7 @@ impl Git {
             .ok_or_else(|| Error::Unsupported("Repository name is not UTF-8".into()))?
             .to_owned();
         let mut branches = Vec::new();
-        let output = self
-            .capture(&[
-                "for-each-ref",
-                "--format=%(refname)%00%(refname:short)",
-                "refs/heads",
-                "refs/remotes",
-                "refs/tags",
-            ])
-            .await?;
-        for record in output.split(|&byte| byte == b'\n') {
+        for record in refs.split(|&byte| byte == b'\n') {
             if record.is_empty() {
                 continue;
             }
