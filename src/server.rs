@@ -23,7 +23,6 @@ use tokio::{
     net::TcpListener,
     sync::{Notify, broadcast, mpsc},
 };
-use tower::ServiceExt;
 
 use crate::{
     api::{self, AppState},
@@ -187,11 +186,16 @@ fn application(state: ServerState, host: String) -> Router {
         .route("/shutdown", post(shutdown_server))
         .fallback(|| async { Failure(StatusCode::NOT_FOUND, "Unknown control route".into()) })
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
+    // The API router is built once; each request resolves its repository from the `{id}`
+    // path segment into the `AppState` extension the handlers read.
+    let api = api::routes().layer(middleware::from_fn_with_state(
+        state.clone(),
+        resolve_repository,
+    ));
     let repository_api = Router::new()
-        .route("/heartbeat", post(heartbeat))
         .route("/close", post(close))
         .route("/events", get(events))
-        .fallback(read_repository);
+        .merge(api);
     Router::new()
         .nest("/_gitto", control)
         .nest("/r/{id}/api", repository_api)
@@ -300,22 +304,25 @@ fn browser_request(headers: &HeaderMap) -> Result<(), Failure> {
     Ok(())
 }
 
-async fn heartbeat(
+/// Resolve the `{id}` captured by `/r/{id}/api` into the repository state the API
+/// handlers read, so the API router itself is built only once at startup.
+async fn resolve_repository(
     State(state): State<ServerState>,
     Path(id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, Failure> {
-    browser_request(&headers)?;
-    state
-        .mutate(move |sessions| {
-            sessions
-                .registry
-                .heartbeat(&id, Instant::now())
-                .map_err(Failure::from)
-        })
-        .await?;
-    state.changed.notify_one();
-    Ok(Json(serde_json::json!({})))
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let path = match state.lock().await {
+        Ok(sessions) => match sessions.registry.repository(&id) {
+            Ok(path) => path,
+            Err(error) => return Failure::from(error).into_response(),
+        },
+        Err(error) => return error.into_response(),
+    };
+    request.extensions_mut().insert(AppState {
+        repository: Arc::new(path),
+    });
+    next.run(request).await
 }
 
 async fn close(
@@ -630,28 +637,6 @@ fn hash_tree(directory: &FsPath, hasher: &mut impl Hasher) {
             Ok(_) => hash_file(&child, hasher),
             Err(_) => hasher.write_u8(0),
         }
-    }
-}
-
-async fn read_repository(
-    State(state): State<ServerState>,
-    Path(id): Path<String>,
-    request: Request,
-) -> Response {
-    let path = match state.lock().await {
-        Ok(sessions) => match sessions.registry.repository(&id) {
-            Ok(path) => path,
-            Err(error) => return Failure::from(error).into_response(),
-        },
-        Err(error) => return error.into_response(),
-    };
-    // Nesting strips /r/<id>/api; each request receives its own immutable repository state.
-    let app = api::routes().with_state(AppState {
-        repository: Arc::new(path),
-    });
-    match app.oneshot(request).await {
-        Ok(response) => response,
-        Err(error) => match error {},
     }
 }
 
@@ -1196,7 +1181,7 @@ mod tests {
     #[tokio::test]
     async fn browser_mutations_require_non_simple_same_origin_requests() {
         let fixture = TestApp::new();
-        let uri = format!("/r/{}/api/heartbeat", fixture.ids[0]);
+        let uri = format!("/r/{}/api/close", fixture.ids[0]);
         for headers in [
             vec![],
             vec![("X-Gitto-Request", "0")],
@@ -1246,15 +1231,13 @@ mod tests {
                 .status(),
             StatusCode::OK
         );
-        for uri in [format!("/r/{first}/api/heartbeat"), close_uri] {
-            assert_eq!(
-                fixture
-                    .request("POST", &uri, &[("X-Gitto-Request", "1")], "")
-                    .await
-                    .status(),
-                StatusCode::NOT_FOUND
-            );
-        }
+        assert_eq!(
+            fixture
+                .request("POST", &close_uri, &[("X-Gitto-Request", "1")], "")
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
         assert_eq!(
             fixture
                 .request("GET", &format!("/r/{first}/api/repo"), &[], "")
@@ -1262,38 +1245,25 @@ mod tests {
                 .status(),
             StatusCode::NOT_FOUND
         );
+        // The other registration still resolves, so its API reaches the query validation.
         assert_eq!(
             fixture
                 .request(
-                    "POST",
-                    &format!("/r/{second}/api/heartbeat"),
-                    &[("X-Gitto-Request", "1")],
+                    "GET",
+                    &format!("/r/{second}/api/file?source=invalid&path=a"),
+                    &[],
                     ""
                 )
                 .await
                 .status(),
-            StatusCode::OK
+            StatusCode::BAD_REQUEST
         );
-        assert_eq!(
-            fixture
-                .state
-                .lock()
-                .await
-                .unwrap()
-                .registry
-                .list(Instant::now())
-                .len(),
-            1
-        );
-        assert!(
-            !fixture
-                .state
-                .lock()
-                .await
-                .unwrap()
-                .registry
-                .should_shutdown(Instant::now())
-        );
+        {
+            let sessions = fixture.state.lock().await.unwrap();
+            assert_eq!(sessions.registry.list(Instant::now()).len(), 1);
+            assert_eq!(sessions.registry.list(Instant::now())[0].id, *second);
+            assert!(!sessions.registry.should_shutdown(Instant::now()));
+        }
         assert_eq!(
             fixture
                 .request(
@@ -1354,7 +1324,7 @@ mod tests {
             fixture
                 .request(
                     "POST",
-                    &format!("/r/{}/api/heartbeat", fixture.ids[0]),
+                    &format!("/r/{}/api/close", fixture.ids[0]),
                     &[("X-Gitto-Request", "1")],
                     ""
                 )
@@ -1367,7 +1337,7 @@ mod tests {
     #[tokio::test]
     async fn cross_origin_requests_cannot_mutate_local_sessions() {
         let app = Router::new()
-            .route("/heartbeat", axum::routing::post(|| async { "active" }))
+            .route("/mutate", axum::routing::post(|| async { "active" }))
             .layer(middleware::from_fn_with_state(
                 "127.0.0.1:47319".to_owned(),
                 protect,
@@ -1383,7 +1353,7 @@ mod tests {
                 .oneshot(
                     Request::builder()
                         .method("POST")
-                        .uri("/heartbeat")
+                        .uri("/mutate")
                         .header(header::HOST, "127.0.0.1:47319")
                         .header(header::ORIGIN, origin)
                         .header("X-Gitto-Request", "1")
@@ -1505,19 +1475,6 @@ mod tests {
         let version = payload["version"].as_str().expect("a version fingerprint");
         assert_eq!(version.len(), 16);
         assert!(version.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        // The legacy heartbeat endpoint keeps working alongside the stream.
-        assert_eq!(
-            fixture
-                .request(
-                    "POST",
-                    &format!("/r/{id}/api/heartbeat"),
-                    &[("X-Gitto-Request", "1")],
-                    ""
-                )
-                .await
-                .status(),
-            StatusCode::OK
-        );
     }
 
     #[tokio::test]

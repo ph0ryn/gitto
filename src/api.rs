@@ -1,6 +1,6 @@
 use axum::{
     Json, Router,
-    extract::{Query, State, rejection::QueryRejection},
+    extract::{Extension, Query, rejection::QueryRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
@@ -10,6 +10,8 @@ use std::{path::PathBuf, sync::Arc};
 
 use crate::git::{self, CommitsQuery, DiffQuery, FileQuery, RevisionQuery, SearchQuery};
 
+/// Repository-specific state inserted as a request extension by the server for each
+/// `/r/{id}/api` request.
 #[derive(Clone)]
 pub struct AppState {
     pub repository: Arc<PathBuf>,
@@ -56,7 +58,12 @@ impl IntoResponse for git::Error {
     }
 }
 
-pub fn routes() -> Router<AppState> {
+/// The API router is built once at startup; the repository itself arrives per request in
+/// `AppState`.
+pub fn routes<S>() -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
     Router::new()
         .route("/repo", get(repo))
         .route("/commits", get(commits))
@@ -74,12 +81,12 @@ pub fn routes() -> Router<AppState> {
         .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "Unknown API route") })
 }
 
-async fn repo(State(state): State<AppState>) -> Result<Json<git::RepoInfo>, git::Error> {
+async fn repo(Extension(state): Extension<AppState>) -> Result<Json<git::RepoInfo>, git::Error> {
     Ok(Json(git::Git::open(git_root(&state)).info().await?))
 }
 
 async fn commits(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     query: Result<Query<CommitsQuery>, QueryRejection>,
 ) -> Result<Json<git::History>, git::Error> {
     let Query(query) = query.map_err(|error| git::Error::Invalid(error.body_text()))?;
@@ -87,7 +94,7 @@ async fn commits(
 }
 
 async fn tree(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     query: Result<Query<RevisionQuery>, QueryRejection>,
 ) -> Result<Json<git::TreeListing>, git::Error> {
     let Query(query) = query.map_err(|error| git::Error::Invalid(error.body_text()))?;
@@ -95,19 +102,21 @@ async fn tree(
 }
 
 async fn file(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     query: Result<Query<FileQuery>, QueryRejection>,
 ) -> Result<Json<git::FileContent>, git::Error> {
     let Query(query) = query.map_err(|error| git::Error::Invalid(error.body_text()))?;
     Ok(Json(git::Git::open(git_root(&state)).file(query).await?))
 }
 
-async fn status(State(state): State<AppState>) -> Result<Json<git::WorkingStatus>, git::Error> {
+async fn status(
+    Extension(state): Extension<AppState>,
+) -> Result<Json<git::WorkingStatus>, git::Error> {
     Ok(Json(git::Git::open(git_root(&state)).status().await?))
 }
 
 async fn search(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     query: Result<Query<SearchQuery>, QueryRejection>,
 ) -> Result<Json<git::SearchResult>, git::Error> {
     let Query(query) = query.map_err(|error| git::Error::Invalid(error.body_text()))?;
@@ -123,7 +132,7 @@ async fn search(
 }
 
 async fn diff(
-    State(state): State<AppState>,
+    Extension(state): Extension<AppState>,
     query: Result<Query<DiffQuery>, QueryRejection>,
 ) -> Result<Json<git::DiffResult>, git::Error> {
     let Query(query) = query.map_err(|error| git::Error::Invalid(error.body_text()))?;
@@ -166,7 +175,7 @@ mod tests {
         let state = AppState {
             repository: Arc::new(PathBuf::from("/no-repository")),
         };
-        let app = routes().with_state(state);
+        let app: Router = routes();
         for uri in [
             "/file?source=invalid&path=a",
             "/file",
@@ -178,11 +187,9 @@ mod tests {
             "/search?source=worktree&query=",
             "/search?source=worktree&query=one%0Atwo",
         ] {
-            let response = app
-                .clone()
-                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
+            let mut request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            request.extensions_mut().insert(state.clone());
+            let response = app.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
         }
