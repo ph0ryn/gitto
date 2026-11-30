@@ -1,5 +1,6 @@
-import CodeViewer, { MAX_HIGHLIGHT_BYTES, MAX_SEARCH_HIGHLIGHTS } from "./codeViewer";
+import CodeViewer from "./codeViewer";
 import EntryIcon from "./entryIcon";
+import { MAX_HIGHLIGHT_BYTES, MAX_SEARCH_HIGHLIGHTS } from "./syntaxHighlight";
 
 export type SearchResult = {
   files: Array<{
@@ -70,7 +71,9 @@ export default function SearchResults({
           {file.snippets.map((snippet) => (
             <div className="search-snippet" key={snippet.startLine}>
               {new TextEncoder().encode(snippet.content).length > MAX_HIGHLIGHT_BYTES ? (
-                <p className="search-summary">Highlighting disabled above 16 KiB.</p>
+                <p className="search-summary">
+                  Highlighting disabled above {MAX_HIGHLIGHT_BYTES / 1024} KiB.
+                </p>
               ) : snippet.content.split(query, MAX_SEARCH_HIGHLIGHTS + 2).length >
                 MAX_SEARCH_HIGHLIGHTS + 1 ? (
                 <p className="search-summary">

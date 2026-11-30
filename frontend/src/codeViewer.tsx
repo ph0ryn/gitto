@@ -1,36 +1,61 @@
-import hljs from "highlight.js/lib/common";
-import nix from "highlight.js/lib/languages/nix";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import "highlight.js/styles/github.css";
 
+import {
+  escapePlaintext,
+  highlightCode,
+  MAX_HIGHLIGHT_BYTES,
+  MAX_SEARCH_HIGHLIGHTS,
+  SYNC_HIGHLIGHT_BYTES,
+} from "./syntaxHighlight";
+
 import type { LineChange } from "./diffLines";
+import type { HighlightRequest, HighlightResponse } from "./syntaxHighlight";
 
-hljs.registerLanguage("nix", nix);
-hljs.registerAliases(["jsx", "mjs", "cjs"], { languageName: "javascript" });
-hljs.registerAliases(["tsx", "mts", "cts"], { languageName: "typescript" });
+let highlightWorker: Worker | null = null;
+let workerUnavailable = false;
+let nextRequestId = 1;
+const pending = new Map<number, (html: string | null) => void>();
 
-// shortcut: synchronous highlighting is limited to 16 KiB, revisit after moving work off the UI thread.
-export const MAX_HIGHLIGHT_BYTES = 16 * 1024;
-export const MAX_SEARCH_HIGHLIGHTS = 1000;
-
-export function highlightCode(content: string, path: string, enabled = true) {
-  const name = path.slice(path.lastIndexOf("/") + 1).toLowerCase();
-  const extension = name.slice(name.lastIndexOf(".") + 1);
-  const language =
-    enabled &&
-    new TextEncoder().encode(content).length <= MAX_HIGHLIGHT_BYTES &&
-    hljs.getLanguage(extension)
-      ? extension
-      : "plaintext";
-  const result = hljs.highlight(content, { language });
-  if (result.errorRaised) throw result.errorRaised;
-  // Preserve CRLF when the highlighted HTML is parsed by the browser.
-  return result.value.replaceAll("\r", "&#13;");
+// One lazily created worker serves every viewer; replies are matched by the
+// monotonic request id so a render that was already replaced is dropped.
+function getHighlightWorker() {
+  if (workerUnavailable) return null;
+  if (highlightWorker) return highlightWorker;
+  try {
+    const worker = new Worker(new URL("./highlightWorker.ts", import.meta.url), {
+      type: "module",
+    });
+    worker.addEventListener("message", ({ data }: MessageEvent<HighlightResponse>) => {
+      const resolve = pending.get(data.id);
+      pending.delete(data.id);
+      resolve?.(data.html);
+    });
+    worker.addEventListener("error", () => {
+      workerUnavailable = true;
+      highlightWorker = null;
+      for (const resolve of pending.values()) resolve(null);
+      pending.clear();
+    });
+    highlightWorker = worker;
+  } catch {
+    workerUnavailable = true;
+  }
+  return highlightWorker;
 }
 
-function highlightMatches(html: string, content: string, query: string) {
-  // shortcut: bound search highlighting too, revisit after rendering large excerpts off the UI thread.
-  if (!query || new TextEncoder().encode(content).length > MAX_HIGHLIGHT_BYTES) return html;
+function requestHighlight(content: string, path: string) {
+  const worker = getHighlightWorker();
+  if (!worker) return null;
+  const id = nextRequestId++;
+  const result = new Promise<string | null>((resolve) => pending.set(id, resolve));
+  worker.postMessage({ id, content, path } satisfies HighlightRequest);
+  return { id, result };
+}
+
+// Search matches are inserted into text nodes so they survive syntax tokens.
+function highlightMatches(html: string, content: string, query: string, enabled: boolean) {
+  if (!query || !enabled) return html;
   const ranges: Array<[number, number]> = [];
   for (
     let start = content.indexOf(query);
@@ -96,9 +121,42 @@ export default function CodeViewer({
     if (lines.length > 1 && lines.at(-1) === "") lines.pop();
     return lines.map((_, index) => index + startLine).join("\n");
   }, [content, startLine]);
+  const bytes = useMemo(() => new TextEncoder().encode(content).length, [content]);
+  // Small content is highlighted while rendering; larger content is sent to the
+  // worker, or highlighted here when no worker is available (unit tests, older runtimes).
+  const deferredHighlighting =
+    bytes > SYNC_HIGHLIGHT_BYTES && bytes <= MAX_HIGHLIGHT_BYTES && typeof Worker !== "undefined";
+  // A worker reply is only used by the render that asked for it.
+  const [workerResult, setWorkerResult] = useState<{ key: string; html: string } | null>(null);
+  const key = `${path}\u0000${content}`;
+  useEffect(() => {
+    if (!deferredHighlighting) return;
+    const request = requestHighlight(content, path);
+    if (!request) return;
+    let active = true;
+    void request.result.then((html) => {
+      if (active && html !== null) setWorkerResult({ key, html });
+    });
+    return () => {
+      active = false;
+      pending.delete(request.id);
+    };
+  }, [content, deferredHighlighting, key, path]);
   const highlighted = useMemo(
-    () => highlightMatches(highlightCode(content, path), content, searchQuery),
-    [content, path, searchQuery],
+    () =>
+      highlightMatches(
+        deferredHighlighting
+          ? workerResult?.key === key
+            ? workerResult.html
+            : escapePlaintext(content)
+          : bytes > MAX_HIGHLIGHT_BYTES
+            ? escapePlaintext(content)
+            : highlightCode(content, path),
+        content,
+        searchQuery,
+        bytes <= MAX_HIGHLIGHT_BYTES,
+      ),
+    [bytes, content, deferredHighlighting, key, path, searchQuery, workerResult],
   );
 
   return (

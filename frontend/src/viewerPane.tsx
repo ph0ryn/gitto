@@ -1,9 +1,10 @@
-import CodeViewer, { MAX_HIGHLIGHT_BYTES } from "./codeViewer";
+import CodeViewer from "./codeViewer";
 import DiffViewer from "./diffViewer";
 import { EmptyState } from "./emptyState";
 import EntryIcon from "./entryIcon";
 import { formatBytes } from "./formatters";
 import SearchResults from "./searchResults";
+import { MAX_HIGHLIGHT_BYTES } from "./syntaxHighlight";
 
 import type { FileView } from "./types";
 import type { Workspace } from "./useWorkspace";

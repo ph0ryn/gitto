@@ -5,6 +5,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import App from "./app";
 import { installFetch, registerCleanup, status } from "./appTestSetup";
+import { MAX_HIGHLIGHT_BYTES } from "./syntaxHighlight";
 
 import type {} from "./fileTree";
 
@@ -66,7 +67,8 @@ describe("App viewer", () => {
   });
 
   it("explains disabled syntax highlighting while preserving a large file", async () => {
-    const content = `const name = "${"語".repeat(6000)}";\n`;
+    const content = `const name = "${"語".repeat(90000)}";\n`;
+    expect(new TextEncoder().encode(content).length).toBeGreaterThan(MAX_HIGHLIGHT_BYTES);
     installFetch({
       fileContent: content,
       trees: { "": [{ name: "main.ts", path: "main.ts", kind: "blob", size: 18000 }] },

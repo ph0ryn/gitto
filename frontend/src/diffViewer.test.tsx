@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import DiffViewer from "./diffViewer";
+import { MAX_HIGHLIGHT_BYTES } from "./syntaxHighlight";
 
 import type { DiffFile } from "./types";
 
@@ -33,7 +34,8 @@ function largePatch(path: string, lines: number) {
 
 describe("DiffViewer", () => {
   it("shows large diffs as safe plain text", () => {
-    const content = `const name = "${"語".repeat(6000)}";\r`;
+    const content = `const name = "${"語".repeat(90000)}";\r`;
+    expect(new TextEncoder().encode(content).length).toBeGreaterThan(MAX_HIGHLIGHT_BYTES);
     const { container } = render(
       <DiffViewer
         view={{ patch: `@@ -0,0 +1 @@\n+${content}\n`, files: [file("main.ts")], truncated: false }}

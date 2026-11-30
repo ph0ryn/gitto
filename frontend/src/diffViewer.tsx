@@ -1,7 +1,7 @@
 import { useRef, useState, type CSSProperties } from "react";
 
-import { highlightCode, MAX_HIGHLIGHT_BYTES } from "./codeViewer";
 import { parseDiff, type DiffLine } from "./diffLines";
+import { highlightCode, MAX_HIGHLIGHT_BYTES } from "./syntaxHighlight";
 
 import type { DiffView } from "./types";
 
