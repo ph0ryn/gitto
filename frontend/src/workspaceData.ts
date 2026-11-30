@@ -3,8 +3,8 @@ import { lineChanges } from "./diffLines";
 import { mergeLocalEntries, type TreeEntry } from "./fileTree";
 
 import type { ChangeEntry } from "./changeTree";
-import type { DiffFile, DiffView } from "./diffViewer";
-import type { FileView, Repo, Status, StatusEntry } from "./types";
+import type { DiffView } from "./diffViewer";
+import type { FileView, Repo, Status } from "./types";
 
 export const EMPTY_STATUS: Status = {
   staged: [],
@@ -27,30 +27,7 @@ export function localFilePaths(status: Status) {
 }
 
 export async function loadStatus(signal?: AbortSignal): Promise<Status> {
-  const status = await api<Status>("/api/status", signal);
-  const [stagedStats, unstagedStats, untrackedStats] = await Promise.all(
-    (["staged", "unstaged", "untracked"] as const).map(async (source) => {
-      const entries =
-        source === "unstaged" ? [...status.unstaged, ...status.conflicts] : status[source];
-      if (entries.length === 0) return new Map<string, DiffFile>();
-      const diff = await api<DiffView>(`/api/diff?source=${source}&statsOnly=true`, signal);
-      return new Map(diff.files.map((file) => [file.path, file]));
-    }),
-  );
-  function withStats(entries: StatusEntry[], files: Map<string, DiffFile>) {
-    return entries.map((entry) => {
-      const file = files.get(entry.path);
-      if (!file) throw new Error(`Diff statistics are missing for ${entry.path}.`);
-      return { ...entry, stats: file };
-    });
-  }
-  return {
-    ...status,
-    staged: withStats(status.staged, stagedStats),
-    unstaged: withStats(status.unstaged, unstagedStats),
-    untracked: withStats(status.untracked, untrackedStats),
-    conflicts: withStats(status.conflicts, unstagedStats),
-  };
+  return api<Status>("/api/status", signal);
 }
 
 export async function loadFile(

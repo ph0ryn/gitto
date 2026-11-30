@@ -93,6 +93,19 @@ pub struct Change {
     pub path: String,
     pub old_path: Option<String>,
     pub status: &'static str,
+    pub stats: DiffFile,
+}
+
+impl Change {
+    /// A change carrying the diff statistics of the same pass that listed it.
+    pub fn new(stats: DiffFile) -> Self {
+        Self {
+            path: stats.path.clone(),
+            old_path: stats.old_path.clone(),
+            status: stats.status,
+            stats,
+        }
+    }
 }
 
 #[derive(Default, Serialize)]

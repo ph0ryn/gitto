@@ -53,6 +53,16 @@ impl DiffEntry {
             too_large: self.too_large,
         }
     }
+
+    fn change(self) -> Change {
+        let stats = self.file();
+        Change {
+            path: self.path,
+            old_path: self.old_path,
+            status: self.status,
+            stats,
+        }
+    }
 }
 
 fn zero_oid(oid: &str) -> bool {
@@ -75,6 +85,30 @@ fn base_diff_args() -> Vec<String> {
     .into_iter()
     .map(str::to_owned)
     .collect()
+}
+
+/// Diff options and positional arguments for one worktree diff source.
+fn worktree_diff_args(
+    source: DiffSource,
+    head: &str,
+    path: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let mut opts = base_diff_args();
+    let mut positional: Vec<String> = Vec::new();
+    match source {
+        DiffSource::Staged => {
+            opts.push("--cached".into());
+            positional.push(head.to_owned());
+        }
+        DiffSource::Worktree => positional.push(head.to_owned()),
+        DiffSource::Unstaged | DiffSource::Untracked => {}
+        DiffSource::Commit => unreachable!("commit diffs use commit_diff"),
+    }
+    if let Some(path) = path {
+        positional.push("--".into());
+        positional.push(path.to_owned());
+    }
+    (opts, positional)
 }
 
 /// Patch output guards the `a/`/`b/` prefixes against user configuration.
@@ -185,21 +219,7 @@ impl Git {
         let conflict_paths: HashSet<String> =
             conflicts.iter().map(|entry| entry.path.clone()).collect();
 
-        let mut opts = base_diff_args();
-        let mut positional: Vec<String> = Vec::new();
-        match source {
-            DiffSource::Staged => {
-                opts.push("--cached".into());
-                positional.push(head.clone());
-            }
-            DiffSource::Worktree => positional.push(head.clone()),
-            DiffSource::Unstaged | DiffSource::Untracked => {}
-            DiffSource::Commit => unreachable!("handled by commit_diff"),
-        }
-        if let Some(path) = &query.path {
-            positional.push("--".into());
-            positional.push(path.clone());
-        }
+        let (opts, positional) = worktree_diff_args(source, &head, query.path.as_deref());
 
         let tracked = if source == DiffSource::Untracked {
             Vec::new()
@@ -241,6 +261,41 @@ impl Git {
             .await?;
         }
         Ok(result)
+    }
+
+    /// Tracked changes with statistics for one worktree diff source.
+    pub(crate) async fn tracked_changes(
+        &self,
+        source: DiffSource,
+        head: &str,
+        conflicts: &HashSet<String>,
+        intent: &[String],
+    ) -> Result<Vec<Change>, Error> {
+        let (opts, positional) = worktree_diff_args(source, head, None);
+        let entries = self
+            .tracked_entries(&opts, &positional, conflicts, intent)
+            .await?;
+        Ok(entries.into_iter().map(DiffEntry::change).collect())
+    }
+
+    /// Untracked changes with statistics, matching `diff --source=untracked`.
+    pub(crate) async fn untracked_changes(&self, intent: &[String]) -> Result<Vec<Change>, Error> {
+        let entries = self.synthesized_untracked(intent, None).await?;
+        Ok(entries.into_iter().map(DiffEntry::change).collect())
+    }
+
+    /// Conflicted changes with statistics against the index's "ours" side, the
+    /// same comparison the unstaged diff of a conflict shows.
+    pub(crate) async fn conflict_changes(&self, head: &str) -> Result<Vec<Change>, Error> {
+        let conflicts = self.conflict_entries().await?;
+        let mut result = DiffResult {
+            patch: String::new(),
+            files: Vec::new(),
+            truncated: false,
+        };
+        self.append_conflicts(&conflicts, head, None, false, true, &mut result)
+            .await?;
+        Ok(result.files.into_iter().map(Change::new).collect())
     }
 
     /// `git diff --raw` and `--numstat` for one diff, zipped positionally, with

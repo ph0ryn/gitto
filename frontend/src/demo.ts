@@ -131,11 +131,15 @@ const localComparisons: Record<
 function localEntries(
   source: keyof Pick<Status, "staged" | "unstaged" | "untracked">,
 ): StatusEntry[] {
-  return diff(...localComparisons[source]).files.map(({ path, oldPath, status }) => ({
-    path,
-    oldPath,
-    status: source === "untracked" ? "untracked" : status,
-  }));
+  return diff(...localComparisons[source]).files.map((file) => {
+    const status = source === "untracked" ? "untracked" : file.status;
+    return {
+      path: file.path,
+      oldPath: file.oldPath,
+      status,
+      stats: { ...file, status },
+    };
+  });
 }
 const status: Status = {
   staged: localEntries("staged"),

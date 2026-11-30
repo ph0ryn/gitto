@@ -382,7 +382,7 @@ describe("App polling", () => {
     expect(screen.getByText("Removed from working tree")).toBeInTheDocument();
   });
 
-  it("keeps the preview when refreshed diff statistics fail", async () => {
+  it("keeps the preview when a refreshed status request fails", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const fetchMock = installFetch();
     await act(async () => {
@@ -395,15 +395,15 @@ describe("App polling", () => {
     fetchMock.mockImplementation((input, init) => {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url === "/api/diff?source=staged&statsOnly=true") {
-        return response({ error: "Statistics unavailable" }, 500);
+      if (url === "/api/status") {
+        return response({ error: "Status unavailable" }, 500);
       }
       return originalFetch(input, init);
     });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2000);
     });
-    expect(screen.getByRole("alert")).toHaveTextContent("Statistics unavailable");
+    expect(screen.getByRole("alert")).toHaveTextContent("Status unavailable");
     expect(screen.getByText("# gitto")).toBeInTheDocument();
   });
 

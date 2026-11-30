@@ -67,6 +67,24 @@ export function installFetch(
 ) {
   const repoData = options.repoData ?? repo;
   const statusData = options.statusData ?? status;
+  const withStats = (entries: TestStatus[keyof TestStatus], source: string) =>
+    entries.map((entry) => ({
+      ...entry,
+      stats: {
+        ...entry,
+        additions: 1,
+        deletions: 1,
+        binary: false,
+        tooLarge: false,
+        ...options.stats?.[`${source}:${entry.path}`],
+      },
+    }));
+  const statusResponse = () => ({
+    staged: withStats(statusData.staged, "staged"),
+    unstaged: withStats(statusData.unstaged, "unstaged"),
+    untracked: withStats(statusData.untracked, "untracked"),
+    conflicts: withStats(statusData.conflicts, "unstaged"),
+  });
   const diffData = options.diffData ?? {
     patch: "@@ -1 +1 @@\n-old\n+new",
     files: [
@@ -95,7 +113,7 @@ export function installFetch(
         if (!entries) throw new Error(`unexpected tree path: ${path}`);
         return response({ ...tree, entries });
       }
-      if (url === "/api/status") return response(statusData);
+      if (url === "/api/status") return response(statusResponse());
       if (url.startsWith("/api/search")) return response(options.searchData);
       if (url.startsWith("/api/file"))
         return response({

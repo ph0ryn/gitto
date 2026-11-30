@@ -112,16 +112,24 @@ describe("Demo API consistency", () => {
   ])(
     "keeps $source status, counts, patches, and file contents consistent",
     async ({ source, before, after }) => {
-      const status =
-        await read<Record<string, Array<{ path: string; status: string; oldPath: null }>>>(
-          "/api/status",
-        );
+      const status = await read<
+        Record<
+          string,
+          Array<{
+            path: string;
+            status: string;
+            oldPath: null;
+            stats: DiffView["files"][number];
+          }>
+        >
+      >("/api/status");
       const view = await read<DiffView>(`/api/diff?source=${source}`);
       const stats = await read<DiffView>(`/api/diff?source=${source}&statsOnly=true`);
       expect(stats).toEqual({ ...view, patch: "" });
       expect(view.files.map(({ path, status, oldPath }) => ({ path, status, oldPath }))).toEqual(
-        status[source],
+        status[source].map(({ path, status, oldPath }) => ({ path, status, oldPath })),
       );
+      expect(status[source].map((entry) => entry.stats)).toEqual(view.files);
       for (const file of view.files) {
         const path = encodeURIComponent(file.path);
         const single = await read<DiffView>(`/api/diff?source=${source}&path=${path}`);
