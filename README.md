@@ -100,6 +100,13 @@ gitto: http://127.0.0.1:47319/r/<ID>/
 - **`Incompatible gitto server`** — 異なるバージョンの共有サーバーが起動している。`gitto --kill` で停止してから再実行する。
 - **`Timed out waiting for the gitto server`** — サーバーの起動に失敗している。エラーメッセージに示されたログファイル（`server.log`）を確認する。
 
+## Documentation
+
+- [spec.md](docs/spec.md)
+- [architecture.md](docs/architecture.md)
+- [verification.md](docs/verification.md)
+- [development.md](docs/development.md)
+
 ## Development
 
 リポジトリのルートで Nix の開発環境に入り、フロントエンドと Rust バイナリをビルドする。
