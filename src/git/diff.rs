@@ -220,7 +220,8 @@ impl Git {
                 .await?
         };
         let synthesized = if matches!(source, DiffSource::Worktree | DiffSource::Untracked) {
-            self.synthesized_untracked(query.path.as_deref()).await?
+            self.synthesized_untracked(query.path.as_deref(), !query.stats_only)
+                .await?
         } else {
             Vec::new()
         };
@@ -267,7 +268,7 @@ impl Git {
 
     /// Untracked changes with statistics, matching `diff --source=untracked`.
     pub(crate) async fn untracked_changes(&self) -> Result<Vec<Change>, Error> {
-        let entries = self.synthesized_untracked(None).await?;
+        let entries = self.synthesized_untracked(None, false).await?;
         Ok(entries.into_iter().map(DiffEntry::change).collect())
     }
 
@@ -410,10 +411,12 @@ impl Git {
         }
     }
 
-    /// Untracked worktree files as synthesized additions with new-file patches.
+    /// Untracked worktree files as synthesized additions, with new-file patches
+    /// only when `build_patch` is set. Statistics are computed either way.
     async fn synthesized_untracked(
         &self,
         path_filter: Option<&str>,
+        build_patch: bool,
     ) -> Result<Vec<DiffEntry>, Error> {
         let output = self
             .output(&["ls-files", "-z", "--others", "--exclude-standard"])
@@ -465,38 +468,7 @@ impl Git {
                         .await?;
                 }
             }
-            let binary = file::binary_content(&bytes);
-            let too_large = !binary && size > MAX_CONTENT as u64;
-            let text = if !binary && size <= MAX_CONTENT as u64 {
-                match String::from_utf8(bytes.clone()) {
-                    Ok(text) => Some(text),
-                    Err(_) => {
-                        return Err(Error::Unsupported("Diff text is not UTF-8".into()));
-                    }
-                }
-            } else {
-                None
-            };
-            let additions = text
-                .as_ref()
-                .map_or(0, |text| text.split_inclusive('\n').count());
-            let patch = if too_large {
-                String::new()
-            } else if binary {
-                binary_untracked_patch(&path, mode, &bytes)
-            } else {
-                text_untracked_patch(&path, mode, &bytes, text.as_deref().unwrap_or_default())
-            };
-            entries.push(DiffEntry {
-                path,
-                old_path: None,
-                status: "untracked",
-                additions,
-                deletions: 0,
-                binary,
-                too_large,
-                patch: Some(patch),
-            });
+            entries.push(untracked_entry(path, mode, &bytes, size, build_patch)?);
         }
         Ok(entries)
     }
@@ -1027,6 +999,50 @@ fn strip_prefix_path(path: &[u8], prefix: &[u8]) -> Option<String> {
     super::utf8(path).ok().map(str::to_owned)
 }
 
+/// Classify one untracked file as a synthesized addition. Statistics always
+/// come from the same reading of `bytes`; the patch text (and its blob hash)
+/// is only built when `build_patch` is set.
+fn untracked_entry(
+    path: String,
+    mode: u32,
+    bytes: &[u8],
+    size: u64,
+    build_patch: bool,
+) -> Result<DiffEntry, Error> {
+    let binary = file::binary_content(bytes);
+    let too_large = !binary && size > MAX_CONTENT as u64;
+    let text = if !binary && size <= MAX_CONTENT as u64 {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Some(text),
+            Err(_) => return Err(Error::Unsupported("Diff text is not UTF-8".into())),
+        }
+    } else {
+        None
+    };
+    let additions = text
+        .as_ref()
+        .map_or(0, |text| text.split_inclusive('\n').count());
+    let patch = build_patch.then(|| {
+        if too_large {
+            String::new()
+        } else if binary {
+            binary_untracked_patch(&path, mode, bytes)
+        } else {
+            text_untracked_patch(&path, mode, bytes, text.unwrap_or_default())
+        }
+    });
+    Ok(DiffEntry {
+        path,
+        old_path: None,
+        status: "untracked",
+        additions,
+        deletions: 0,
+        binary,
+        too_large,
+        patch,
+    })
+}
+
 /// Unified diff body of a new file, in the form `git diff` prints for an
 /// addition.
 fn text_untracked_patch(path: &str, mode: u32, bytes: &[u8], text: &str) -> String {
@@ -1173,6 +1189,71 @@ fn range_count(range: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry_stats(
+        entry: &DiffEntry,
+    ) -> (
+        String,
+        Option<String>,
+        &'static str,
+        usize,
+        usize,
+        bool,
+        bool,
+    ) {
+        (
+            entry.path.clone(),
+            entry.old_path.clone(),
+            entry.status,
+            entry.additions,
+            entry.deletions,
+            entry.binary,
+            entry.too_large,
+        )
+    }
+
+    fn assert_stats_only_matches(
+        path: &str,
+        bytes: &[u8],
+        size: u64,
+        additions: usize,
+        binary: bool,
+        too_large: bool,
+    ) {
+        let full = untracked_entry(path.to_owned(), 0o100644, bytes, size, true).unwrap();
+        let stats = untracked_entry(path.to_owned(), 0o100644, bytes, size, false).unwrap();
+        assert!(full.patch.is_some(), "{path}");
+        assert!(stats.patch.is_none(), "{path}");
+        assert_eq!(entry_stats(&stats), entry_stats(&full), "{path}");
+        assert_eq!(stats.status, "untracked", "{path}");
+        assert_eq!(stats.additions, additions, "{path}");
+        assert_eq!(stats.deletions, 0, "{path}");
+        assert_eq!(stats.binary, binary, "{path}");
+        assert_eq!(stats.too_large, too_large, "{path}");
+    }
+
+    #[test]
+    fn stats_only_untracked_entries_keep_the_stats_without_a_patch() {
+        assert_stats_only_matches("new.txt", b"one\ntwo\n", 8, 2, false, false);
+        assert_stats_only_matches("last.txt", b"one", 3, 1, false, false);
+        assert_stats_only_matches("image.bin", b"\0\x01\x02", 3, 0, true, false);
+        assert_stats_only_matches("large.txt", b"x\n", MAX_CONTENT as u64 + 1, 0, false, true);
+    }
+
+    #[test]
+    fn full_untracked_entries_keep_the_unified_diff_patch() {
+        let bytes = b"one\ntwo\n";
+        let entry = untracked_entry("new.txt".into(), 0o100755, bytes, bytes.len() as u64, true)
+            .expect("entry");
+        let patch = entry.patch.expect("patch");
+        assert!(
+            patch.starts_with(
+                "diff --git a/new.txt b/new.txt\nnew file mode 100755\nindex 0000000.."
+            )
+        );
+        assert!(patch.contains("\n--- /dev/null\n+++ b/new.txt\n"));
+        assert!(patch.ends_with("\n@@ -0,0 +1,2 @@\n+one\n+two\n"));
+    }
 
     #[test]
     fn untracked_patch_hunk_headers_match_git_format() {
