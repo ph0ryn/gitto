@@ -59,6 +59,14 @@ class FakeEventSource {
     this.emit("change", new MessageEvent("change", { data: JSON.stringify({ version }) }));
   }
 
+  /** The version the stream starts from: sent on every (re)connect, not on a change. */
+  snapshot(version: string) {
+    this.emit(
+      "change",
+      new MessageEvent("change", { data: JSON.stringify({ version, snapshot: true }) }),
+    );
+  }
+
   repositoryClosed() {
     this.emit("closed", new MessageEvent("closed", { data: "{}" }));
   }
@@ -166,6 +174,57 @@ describe("Repository session", () => {
       instances[0]["emit"]("change", new MessageEvent("change", { data: '{"version":42}' }));
     });
     expect(screen.getByTestId("version")).toHaveTextContent("def456");
+  });
+
+  it("treats the snapshot a stream opens with as its baseline", async () => {
+    stubEventSource();
+    await mount(<VersionProbe />);
+    expect(screen.getByTestId("version")).toHaveTextContent("none");
+    await act(async () => {
+      instances[0].open();
+      instances[0].snapshot("base-version");
+    });
+    expect(screen.getByTestId("version")).toHaveTextContent("none");
+    await act(async () => instances[0].change("changed-version"));
+    expect(screen.getByTestId("version")).toHaveTextContent("changed-version");
+  });
+
+  it("publishes a reconnect snapshot that differs from the version this tab has", async () => {
+    stubEventSource();
+    await mount(<VersionProbe />);
+    await act(async () => {
+      instances[0].open();
+      instances[0].snapshot("base-version");
+    });
+    await act(async () => instances[0].fail(true));
+    expect(screen.getByRole("status")).toHaveTextContent("Reconnecting");
+    await act(async () => {
+      instances[0].open();
+      // Nothing changed while the stream was down.
+      instances[0].snapshot("base-version");
+    });
+    expect(screen.getByTestId("version")).toHaveTextContent("none");
+    await act(async () => instances[0].snapshot("missed-version"));
+    expect(screen.getByTestId("version")).toHaveTextContent("missed-version");
+  });
+
+  it("refreshes the workspace only for a reconnect snapshot that reports a missed change", async () => {
+    stubEventSource();
+    const fetchMock = installFetch();
+    await mount();
+    await act(async () => {
+      instances[0].open();
+      instances[0].snapshot("base-version");
+    });
+    const loaded = fetchMock.mock.calls.length;
+    await act(async () => instances[0].fail(true));
+    await act(async () => {
+      instances[0].open();
+      instances[0].snapshot("base-version");
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(loaded);
+    await act(async () => instances[0].snapshot("missed-version"));
+    await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(loaded));
   });
 
   it("shows a reconnecting banner without unmounting the repository view", async () => {

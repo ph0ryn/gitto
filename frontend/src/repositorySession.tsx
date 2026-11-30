@@ -12,6 +12,12 @@ export interface RepositoryEvents {
   version: string | null;
 }
 
+/**
+ * One `event: change` payload. `snapshot` marks the version the stream starts from, which
+ * the server sends on every (re)connect instead of only reporting later changes.
+ */
+type ChangePayload = { version?: string; snapshot?: boolean };
+
 const RepositoryEventsContext = createContext<RepositoryEvents>({ version: null });
 
 /**
@@ -50,6 +56,11 @@ export default function RepositorySession({ children }: { children: ReactNode })
   const [closing, setClosing] = useState(false);
   const [closeError, setCloseError] = useState<string | null>(null);
   const closeRequest = useRef<AbortController | null>(null);
+  // The fingerprint this tab already reflects. The stream's first snapshot is the state the
+  // workspace loaded with, so it only seeds the baseline; a snapshot after a reconnect that
+  // differs from it is a change this tab missed and must refresh like any other.
+  const servedVersion = useRef<string | null>(null);
+  const synced = useRef(false);
   const closed = state === "closed";
 
   useEffect(() => {
@@ -59,12 +70,22 @@ export default function RepositorySession({ children }: { children: ReactNode })
       setState((current) => (current === "closed" ? current : "connected"));
     });
     source.addEventListener("change", (event) => {
+      let payload: ChangePayload;
       try {
-        const payload = JSON.parse((event as MessageEvent).data) as { version?: string };
-        if (typeof payload.version === "string") setVersion(payload.version);
+        payload = JSON.parse((event as MessageEvent).data) as ChangePayload;
       } catch {
         // A malformed event never justifies unmounting the repository view.
+        return;
       }
+      if (typeof payload.version !== "string") return;
+      if (payload.snapshot === true && !synced.current) {
+        synced.current = true;
+        servedVersion.current = payload.version;
+        return;
+      }
+      if (payload.version === servedVersion.current) return;
+      servedVersion.current = payload.version;
+      setVersion(payload.version);
     });
     source.addEventListener("closed", () => setState("closed"));
     source.onerror = () => {

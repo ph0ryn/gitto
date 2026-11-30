@@ -11,6 +11,7 @@ use axum::{
 };
 use futures_core::Stream;
 use std::{
+    collections::HashMap,
     fs,
     hash::Hasher,
     path::{Path as FsPath, PathBuf},
@@ -21,7 +22,7 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{Notify, broadcast, mpsc},
+    sync::{Notify, broadcast, mpsc, watch},
 };
 
 use crate::{
@@ -33,7 +34,7 @@ use crate::{
     registry::{self, Registration, Registry},
 };
 
-/// How often an open event stream re-stats the repository's Git metadata.
+/// How often a repository's shared watcher re-stats its Git metadata.
 const CHANGE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How often an open event stream refreshes its session deadline in the registry.
 const SESSION_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
@@ -50,6 +51,8 @@ struct ServerState {
     sessions: Arc<tokio::sync::Mutex<Sessions>>,
     /// IDs of repositories removed via the close endpoint, broadcast to open event streams.
     closed: broadcast::Sender<String>,
+    /// One shared fingerprint watcher per open registration, however many tabs subscribe.
+    watchers: Watchers,
     token: Arc<str>,
     changed: Arc<Notify>,
 }
@@ -63,6 +66,7 @@ impl ServerState {
                 stopping: false,
             })),
             closed,
+            watchers: Watchers::default(),
             token: token.into(),
             changed: Arc::new(Notify::new()),
         }
@@ -103,6 +107,99 @@ impl ServerState {
             Err(error) => Err(Failure::internal(format!("Registry task failed: {error}"))),
         }
     }
+}
+
+/// The latest fingerprint of each repository that currently has a subscriber.
+///
+/// Every tab on the same registration shares one polling task instead of running its own
+/// `git status` loop, and the task stops when its last subscriber disconnects.
+#[derive(Clone, Default)]
+struct Watchers {
+    active: Arc<tokio::sync::Mutex<HashMap<String, watch::Sender<Option<String>>>>>,
+}
+
+impl Watchers {
+    /// Subscribe to a repository's changes, starting its shared watcher for the first
+    /// subscriber. The returned receiver starts at the version observed right now.
+    async fn subscribe(&self, id: &str, path: &FsPath) -> watch::Receiver<Option<String>> {
+        if let Some(sender) = self.active.lock().await.get(id) {
+            return sender.subscribe();
+        }
+        // Re-stat outside the map lock: the fingerprint reads the repository and other
+        // registrations must stay subscribable meanwhile.
+        let baseline = repository_fingerprint(path).await;
+        let mut active = self.active.lock().await;
+        if let Some(sender) = active.get(id) {
+            // Another tab started the watcher while this one measured a baseline.
+            return sender.subscribe();
+        }
+        let (sender, receiver) = watch::channel(baseline);
+        active.insert(id.to_owned(), sender.clone());
+        tokio::spawn(watch_repository_changes(
+            self.active.clone(),
+            id.to_owned(),
+            path.to_path_buf(),
+            sender,
+        ));
+        receiver
+    }
+
+    #[cfg(test)]
+    async fn len(&self) -> usize {
+        self.active.lock().await.len()
+    }
+}
+
+/// Poll one repository's fingerprint and publish every new version to its subscribers.
+/// The task ends, dropping its map entry, once the last subscriber is gone.
+async fn watch_repository_changes(
+    active: Arc<tokio::sync::Mutex<HashMap<String, watch::Sender<Option<String>>>>>,
+    id: String,
+    path: PathBuf,
+    sender: watch::Sender<Option<String>>,
+) {
+    let mut poll = tokio::time::interval_at(
+        tokio::time::Instant::now() + CHANGE_POLL_INTERVAL,
+        CHANGE_POLL_INTERVAL,
+    );
+    loop {
+        tokio::select! {
+            _ = sender.closed() => {
+                if stop_watcher_if_idle(&active, &id, &sender).await {
+                    break;
+                }
+            }
+            _ = poll.tick() => {
+                let current = repository_fingerprint(&path).await;
+                if *sender.borrow() != current {
+                    // Only fails when the last subscriber left; `closed` handles that.
+                    let _ = sender.send(current);
+                }
+            }
+        }
+    }
+}
+
+/// Drop the shared entry for `id` when nobody listens any more. Returns false when a
+/// subscriber arrived in the meantime, so the watcher keeps polling.
+async fn stop_watcher_if_idle(
+    active: &tokio::sync::Mutex<HashMap<String, watch::Sender<Option<String>>>>,
+    id: &str,
+    sender: &watch::Sender<Option<String>>,
+) -> bool {
+    let mut active = active.lock().await;
+    if !active
+        .get(id)
+        .is_some_and(|entry| entry.same_channel(sender))
+    {
+        // Superseded by a newer watcher: nothing left to publish.
+        return true;
+    }
+    if sender.receiver_count() > 0 {
+        return false;
+    }
+    active.remove(id);
+    true
 }
 
 #[derive(Debug)]
@@ -367,17 +464,12 @@ async fn events(
             }
         })
         .await?;
-    // Capture the baseline before answering so a repository edited right after the
-    // stream opens still produces a change event.
-    let fingerprint = repository_fingerprint(&path).await;
+    // Subscribe to the repository's shared watcher before answering so a repository edited
+    // right after the stream opens still produces a change event.
+    let versions = state.watchers.subscribe(&id, &path).await;
     let (sender, receiver) = mpsc::channel(16);
     tokio::spawn(stream_repository_events(
-        state,
-        id,
-        path,
-        fingerprint,
-        closed,
-        sender,
+        state, id, versions, closed, sender,
     ));
     Ok(Sse::new(EventStream(receiver))
         .keep_alive(KeepAlive::default())
@@ -397,85 +489,108 @@ impl Stream for EventStream {
 async fn stream_repository_events(
     state: ServerState,
     id: String,
-    path: PathBuf,
-    mut fingerprint: Option<String>,
+    mut versions: watch::Receiver<Option<String>>,
     mut closed: broadcast::Receiver<String>,
     sender: mpsc::Sender<Result<Event, std::convert::Infallible>>,
 ) {
-    let mut changes = tokio::time::interval_at(
-        tokio::time::Instant::now() + CHANGE_POLL_INTERVAL,
-        CHANGE_POLL_INTERVAL,
-    );
     let mut refresh = tokio::time::interval_at(
         tokio::time::Instant::now() + SESSION_REFRESH_INTERVAL,
         SESSION_REFRESH_INTERVAL,
     );
-    loop {
-        tokio::select! {
-            // The stream body was dropped (client disconnected); release its slot.
-            _ = sender.closed() => break,
-            _ = changes.tick() => {
-                let current = repository_fingerprint(&path).await;
-                if current != fingerprint {
-                    fingerprint = current;
-                    let version = fingerprint.as_deref().unwrap_or("unknown");
-                    let event = Event::default()
-                        .event(protocol::event_stream::CHANGE)
-                        .data(serde_json::json!({ "version": version }).to_string());
-                    if sender.send(Ok(event)).await.is_err() {
+    // The version is sent on connect too, so a client that reconnects learns about the
+    // changes it missed. `snapshot` marks it as the starting state, not a change event.
+    let mut version = versions.borrow_and_update().clone();
+    if send_version(&sender, &version, true).await {
+        loop {
+            tokio::select! {
+                // The stream body was dropped (client disconnected); release its slot.
+                _ = sender.closed() => break,
+                changed = versions.changed() => match changed {
+                    Ok(()) => {
+                        let current = versions.borrow_and_update().clone();
+                        if current != version {
+                            version = current;
+                            if !send_version(&sender, &version, false).await {
+                                break;
+                            }
+                        }
+                    }
+                    // The shared watcher handed out a channel it then stopped serving.
+                    Err(_) => {
+                        eprintln!("gitto: the repository change watcher stopped");
                         break;
                     }
+                },
+                _ = refresh.tick() => {
+                    // The open stream keeps the session alive; once it ends, the ordinary
+                    // heartbeat timeout starts from this refreshed deadline.
+                    let _ = state
+                        .mutate({
+                            let id = id.clone();
+                            move |sessions| {
+                                let _ = sessions.registry.heartbeat(&id, Instant::now());
+                                Ok::<(), Failure>(())
+                            }
+                        })
+                        .await;
                 }
-            }
-            _ = refresh.tick() => {
-                // The open stream keeps the session alive; once it ends, the ordinary
-                // heartbeat timeout starts from this refreshed deadline.
-                let _ = state
-                    .mutate({
-                        let id = id.clone();
-                        move |sessions| {
-                            let _ = sessions.registry.heartbeat(&id, Instant::now());
-                            Ok::<(), Failure>(())
-                        }
-                    })
-                    .await;
-            }
-            removal = closed.recv() => match removal {
-                Ok(removed) if removed == id => {
-                    let event = Event::default()
-                        .event(protocol::event_stream::CLOSED)
-                        .data("{}");
-                    let _ = sender.send(Ok(event)).await;
-                    break;
-                }
-                Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(missed)) => {
-                    // Missed events may hide this repository's removal; re-check.
-                    let alive = state
-                        .lock()
-                        .await
-                        .map(|sessions| sessions.registry.repository(&id).is_ok())
-                        .unwrap_or(false);
-                    if !alive {
+                removal = closed.recv() => match removal {
+                    Ok(removed) if removed == id => {
                         let event = Event::default()
                             .event(protocol::event_stream::CLOSED)
                             .data("{}");
                         let _ = sender.send(Ok(event)).await;
                         break;
                     }
-                    eprintln!("gitto: the event stream missed {missed} notifications");
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            },
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        // Missed events may hide this repository's removal; re-check.
+                        let alive = state
+                            .lock()
+                            .await
+                            .map(|sessions| sessions.registry.repository(&id).is_ok())
+                            .unwrap_or(false);
+                        if !alive {
+                            let event = Event::default()
+                                .event(protocol::event_stream::CLOSED)
+                                .data("{}");
+                            let _ = sender.send(Ok(event)).await;
+                            break;
+                        }
+                        eprintln!("gitto: the event stream missed {missed} notifications");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+            }
         }
     }
-    // Paired with open_session; the stream ends when the client disconnects.
+    // Paired with open_session; the stream ends when the client disconnects. Dropping the
+    // watcher subscription here lets the shared task stop once its last tab is gone.
+    drop(versions);
     let _ = state
         .mutate(move |sessions| {
             sessions.registry.close_session(&id);
             Ok::<(), Failure>(())
         })
         .await;
+}
+
+/// Queue one `event: change` frame; false when the client is already gone.
+async fn send_version(
+    sender: &mpsc::Sender<Result<Event, std::convert::Infallible>>,
+    version: &Option<String>,
+    snapshot: bool,
+) -> bool {
+    let version = version.as_deref().unwrap_or("unknown");
+    let data = if snapshot {
+        serde_json::json!({ "version": version, "snapshot": true })
+    } else {
+        serde_json::json!({ "version": version })
+    };
+    let event = Event::default()
+        .event(protocol::event_stream::CHANGE)
+        .data(data.to_string());
+    sender.send(Ok(event)).await.is_ok()
 }
 
 /// A cheap identity of the repository state, recomputed without any Git object walks:
@@ -1417,11 +1532,47 @@ mod tests {
     }
 
     async fn data_line(text: &str) -> serde_json::Value {
-        let line = text
-            .lines()
-            .find(|line| line.starts_with("data: "))
-            .expect("a data line");
-        serde_json::from_str(line.trim_start_matches("data: ")).unwrap()
+        data_lines(text).into_iter().next().expect("a data line")
+    }
+
+    /// Every `data:` payload the stream has delivered so far, in order.
+    fn data_lines(text: &str) -> Vec<serde_json::Value> {
+        text.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect()
+    }
+
+    /// A repository-shaped directory so the fingerprint has something to observe.
+    fn create_repository(fixture: &TestApp, name: &str) -> PathBuf {
+        let repository = fixture.directory.join(name).join(".git");
+        fs::create_dir_all(&repository).unwrap();
+        fs::write(repository.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        repository
+    }
+
+    async fn open_stream(fixture: &TestApp, id: &str) -> (Body, String) {
+        let response = fixture
+            .request("GET", &format!("/r/{id}/api/events"), &[], "")
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let mut text = String::new();
+        assert!(
+            next_chunk(&mut body, &mut text).await,
+            "a stream opens with the repository's current version"
+        );
+        (body, text)
+    }
+
+    fn assert_version(payload: &serde_json::Value) -> String {
+        let version = payload["version"]
+            .as_str()
+            .expect("a version fingerprint")
+            .to_owned();
+        assert_eq!(version.len(), 16);
+        assert!(version.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        version
     }
 
     #[tokio::test]
@@ -1435,10 +1586,7 @@ mod tests {
                 .status(),
             StatusCode::NOT_FOUND
         );
-        // Give the fingerprint something repository-shaped to observe.
-        let repository = fixture.directory.join("one").join(".git");
-        fs::create_dir_all(&repository).unwrap();
-        fs::write(repository.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        let repository = create_repository(&fixture, "one");
         tokio::time::pause();
         let response = fixture
             .request("GET", &format!("/r/{id}/api/events"), &[], "")
@@ -1458,23 +1606,128 @@ mod tests {
         }
         let mut body = response.into_body();
         let mut text = String::new();
-        tokio::time::advance(CHANGE_POLL_INTERVAL * 3).await;
+        // The first event is the version the stream starts from, not a change.
         assert!(
-            text.is_empty(),
-            "an unchanged repository must not push change events"
+            next_chunk(&mut body, &mut text).await,
+            "a stream opens with the repository's current version"
         );
+        assert!(text.contains("event: change"));
+        let payloads = data_lines(&text);
+        assert_eq!(payloads.len(), 1, "one snapshot on connect");
+        assert_eq!(payloads[0]["snapshot"], serde_json::Value::Bool(true));
+        let baseline = assert_version(&payloads[0]);
+        // Only a real change is pushed afterwards, without the snapshot marker.
         fs::write(repository.join("HEAD"), b"ref: refs/heads/topic\n").unwrap();
         tokio::time::advance(CHANGE_POLL_INTERVAL * 3).await;
-        while !text.contains("event: change") {
+        while data_lines(&text).len() < 2 {
             assert!(
                 next_chunk(&mut body, &mut text).await,
                 "missing change event"
             );
         }
-        let payload = data_line(&text).await;
-        let version = payload["version"].as_str().expect("a version fingerprint");
-        assert_eq!(version.len(), 16);
-        assert!(version.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let payloads = data_lines(&text);
+        assert!(
+            payloads[1].get("snapshot").is_none(),
+            "a change event carries no snapshot marker"
+        );
+        assert_ne!(assert_version(&payloads[1]), baseline);
+    }
+
+    /// Poll the server until the shared watcher map holds `expected` entries. The entry is
+    /// removed by the watcher task itself, so the test must let background tasks run.
+    async fn wait_for_watchers(fixture: &TestApp, expected: usize) {
+        for _ in 0..50 {
+            if fixture.state.watchers.len().await == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "expected {expected} shared watchers, found {}",
+            fixture.state.watchers.len().await
+        );
+    }
+
+    #[tokio::test]
+    async fn one_shared_watcher_serves_every_tab_and_each_repository_keeps_its_own() {
+        let fixture = TestApp::new();
+        let repository = create_repository(&fixture, "one");
+        tokio::time::pause();
+        let (mut first_body, mut first_text) = open_stream(&fixture, &fixture.ids[0]).await;
+        let (mut second_body, mut second_text) = open_stream(&fixture, &fixture.ids[0]).await;
+        assert_eq!(
+            data_lines(&first_text)[0],
+            data_lines(&second_text)[0],
+            "both tabs start from the same shared version"
+        );
+        assert_eq!(
+            fixture.state.watchers.len().await,
+            1,
+            "tabs on one registration share a single polling task"
+        );
+        let (_other_body, other_text) = open_stream(&fixture, &fixture.ids[1]).await;
+        assert_eq!(
+            fixture.state.watchers.len().await,
+            2,
+            "each registration has its own watcher"
+        );
+        assert_version(&data_lines(&other_text)[0]);
+
+        // One poll of the shared watcher reaches every tab with the same version.
+        fs::write(repository.join("HEAD"), b"ref: refs/heads/topic\n").unwrap();
+        tokio::time::advance(CHANGE_POLL_INTERVAL * 3).await;
+        while data_lines(&first_text).len() < 2 {
+            assert!(next_chunk(&mut first_body, &mut first_text).await);
+        }
+        while data_lines(&second_text).len() < 2 {
+            assert!(next_chunk(&mut second_body, &mut second_text).await);
+        }
+        assert_eq!(data_lines(&second_text)[1], data_lines(&first_text)[1]);
+        assert_ne!(
+            data_lines(&first_text)[1]["version"],
+            data_lines(&first_text)[0]["version"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reconnecting_stream_starts_with_the_version_it_missed() {
+        let fixture = TestApp::new();
+        let id = &fixture.ids[0];
+        let repository = create_repository(&fixture, "one");
+        tokio::time::pause();
+        let (body, text) = open_stream(&fixture, id).await;
+        let baseline = assert_version(&data_lines(&text)[0]);
+        drop(body);
+        wait_for_watchers(&fixture, 0).await;
+
+        // The repository changed while the tab was disconnected.
+        fs::write(repository.join("HEAD"), b"ref: refs/heads/topic\n").unwrap();
+        let (_body, text) = open_stream(&fixture, id).await;
+        let payloads = data_lines(&text);
+        assert_eq!(payloads[0]["snapshot"], serde_json::Value::Bool(true));
+        assert_ne!(
+            assert_version(&payloads[0]),
+            baseline,
+            "a reconnecting stream must report the version seen now"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_shared_watcher_stops_with_its_last_subscriber() {
+        let fixture = TestApp::new();
+        create_repository(&fixture, "one");
+        let (first_body, _) = open_stream(&fixture, &fixture.ids[0]).await;
+        let (second_body, _) = open_stream(&fixture, &fixture.ids[0]).await;
+        assert_eq!(fixture.state.watchers.len().await, 1);
+        drop(first_body);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            fixture.state.watchers.len().await,
+            1,
+            "the remaining tab keeps the watcher alive"
+        );
+        drop(second_body);
+        wait_for_watchers(&fixture, 0).await;
     }
 
     #[tokio::test]
