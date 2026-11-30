@@ -633,6 +633,7 @@ describe("App", () => {
     const change = await screen.findByRole("button", {
       name: "src/main.ts diff (Staged · modified)",
     });
+    await waitFor(() => expect(change.querySelector("svg.entry-icon path")).toBeInTheDocument());
     expect(change.querySelector("svg.entry-icon path")).toHaveAttribute(
       "d",
       icons.icons.typescript.body.match(/ d="([^"]+)"/)?.[1],
@@ -643,6 +644,9 @@ describe("App", () => {
     await user.click(screen.getByRole("button", { name: "README.md" }));
     const viewer = screen.getByRole("region", { name: "Repository content" });
     await within(viewer).findByRole("heading", { name: "README.md" });
+    await waitFor(() =>
+      expect(viewer.querySelector("header svg.entry-icon path")).toBeInTheDocument(),
+    );
     expect(viewer.querySelector("header svg.entry-icon path")).toHaveAttribute(
       "d",
       icons.icons.readme.body.match(/ d="([^"]+)"/)?.[1],
