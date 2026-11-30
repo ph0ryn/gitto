@@ -5,14 +5,28 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{path::PathBuf, sync::Arc};
 
-use crate::git;
+use crate::git::{self, CommitsQuery, DiffQuery, FileQuery, RevisionQuery, SearchQuery};
 
 #[derive(Clone)]
 pub struct AppState {
     pub repository: Arc<PathBuf>,
+}
+
+/// Non-Git API errors for route fallbacks.
+#[derive(Debug)]
+struct ApiError(StatusCode, &'static str);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        #[derive(Serialize)]
+        struct ErrorBody {
+            error: &'static str,
+        }
+        (self.0, Json(ErrorBody { error: self.1 })).into_response()
+    }
 }
 
 impl IntoResponse for git::Error {
@@ -22,18 +36,11 @@ impl IntoResponse for git::Error {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Unsupported(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::NoWorktree => StatusCode::CONFLICT,
-            Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
-            Self::Git(error) => match error.code() {
-                git2::ErrorCode::NotFound | git2::ErrorCode::UnbornBranch => StatusCode::NOT_FOUND,
-                git2::ErrorCode::InvalidSpec | git2::ErrorCode::Ambiguous => {
-                    StatusCode::BAD_REQUEST
-                }
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            },
+            Self::Git(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 StatusCode::NOT_FOUND
             }
-            Self::Io(_) | Self::Task(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         #[derive(Serialize)]
         struct ErrorBody {
@@ -49,86 +56,21 @@ impl IntoResponse for git::Error {
     }
 }
 
-#[derive(Deserialize)]
-pub struct RevisionQuery {
-    #[serde(default = "head")]
-    pub revision: String,
-    #[serde(default)]
-    pub path: String,
-}
-
-#[derive(Deserialize)]
-pub struct CommitsQuery {
-    #[serde(default = "head")]
-    pub revision: String,
-    #[serde(default)]
-    pub offset: usize,
-    #[serde(default = "page_size")]
-    pub limit: usize,
-}
-
-#[derive(Clone, Copy, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum FileSource {
-    Commit,
-    Index,
-    Worktree,
-}
-
-#[derive(Deserialize)]
-pub struct FileQuery {
-    #[serde(default = "commit_source")]
-    pub source: FileSource,
-    #[serde(default = "head")]
-    pub revision: String,
-    pub path: String,
-}
-
-#[derive(Clone, Copy, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum SearchSource {
-    Commit,
-    Worktree,
-}
-
-#[derive(Deserialize)]
-pub struct SearchQuery {
-    pub source: SearchSource,
-    #[serde(default = "head")]
-    pub revision: String,
-    pub query: String,
-}
-
-#[derive(Clone, Copy, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum DiffSource {
-    Staged,
-    Unstaged,
-    Untracked,
-    Worktree,
-    Commit,
-}
-
-#[derive(Deserialize)]
-pub struct DiffQuery {
-    pub source: DiffSource,
-    #[serde(default = "head")]
-    pub revision: String,
-    pub path: Option<String>,
-    #[serde(default, rename = "statsOnly")]
-    pub stats_only: bool,
-}
-
-fn head() -> String {
-    "HEAD".into()
-}
-
-fn page_size() -> usize {
-    50
-}
-
-fn commit_source() -> FileSource {
-    FileSource::Commit
+/// Temporary shim: `server.rs` still resolves repositories with `git2`; the
+/// coordinator will replace that call with `git::discover_repository_root` and
+/// drop `git2` from `Cargo.toml` during integration.
+impl From<git2::Error> for git::Error {
+    fn from(error: git2::Error) -> Self {
+        match error.code() {
+            git2::ErrorCode::NotFound | git2::ErrorCode::UnbornBranch => {
+                git::Error::NotFound(error.to_string())
+            }
+            git2::ErrorCode::InvalidSpec | git2::ErrorCode::Ambiguous => {
+                git::Error::Invalid(error.to_string())
+            }
+            _ => git::Error::Git(error.to_string()),
+        }
+    }
 }
 
 pub fn routes() -> Router<AppState> {
@@ -140,22 +82,17 @@ pub fn routes() -> Router<AppState> {
         .route("/search", get(search))
         .route("/status", get(status))
         .route("/diff", get(diff))
-        .method_not_allowed_fallback(|| async { git::Error::MethodNotAllowed })
-        .fallback(|| async { git::Error::NotFound("Unknown API route".into()) })
-}
-
-async fn read<T: Send + 'static>(
-    state: AppState,
-    action: impl FnOnce(git2::Repository) -> Result<T, git::Error> + Send + 'static,
-) -> Result<Json<T>, git::Error> {
-    // libgit2 is blocking and Repository is not Sync; open a fresh handle per request.
-    tokio::task::spawn_blocking(move || action(git2::Repository::open(&*state.repository)?))
-        .await?
-        .map(Json)
+        .method_not_allowed_fallback(|| async {
+            ApiError(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "Only GET requests are supported",
+            )
+        })
+        .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "Unknown API route") })
 }
 
 async fn repo(State(state): State<AppState>) -> Result<Json<git::RepoInfo>, git::Error> {
-    read(state, |repo| git::info(&repo)).await
+    Ok(Json(git::Git::open(git_root(&state)).info().await?))
 }
 
 async fn commits(
@@ -163,7 +100,7 @@ async fn commits(
     query: Result<Query<CommitsQuery>, QueryRejection>,
 ) -> Result<Json<git::History>, git::Error> {
     let Query(query) = query.map_err(|error| git::Error::Invalid(error.body_text()))?;
-    read(state, move |repo| git::commits(&repo, query)).await
+    Ok(Json(git::Git::open(git_root(&state)).commits(query).await?))
 }
 
 async fn tree(
@@ -171,7 +108,7 @@ async fn tree(
     query: Result<Query<RevisionQuery>, QueryRejection>,
 ) -> Result<Json<git::TreeListing>, git::Error> {
     let Query(query) = query.map_err(|error| git::Error::Invalid(error.body_text()))?;
-    read(state, move |repo| git::tree(&repo, query)).await
+    Ok(Json(git::Git::open(git_root(&state)).tree(query).await?))
 }
 
 async fn file(
@@ -179,11 +116,11 @@ async fn file(
     query: Result<Query<FileQuery>, QueryRejection>,
 ) -> Result<Json<git::FileContent>, git::Error> {
     let Query(query) = query.map_err(|error| git::Error::Invalid(error.body_text()))?;
-    read(state, move |repo| git::file(&repo, query)).await
+    Ok(Json(git::Git::open(git_root(&state)).file(query).await?))
 }
 
 async fn status(State(state): State<AppState>) -> Result<Json<git::WorkingStatus>, git::Error> {
-    read(state, |repo| git::status(&repo)).await
+    Ok(Json(git::Git::open(git_root(&state)).status().await?))
 }
 
 async fn search(
@@ -199,7 +136,7 @@ async fn search(
             "Search text must be a single nonempty line of at most 1024 bytes".into(),
         ));
     }
-    read(state, move |repo| git::search(&repo, query)).await
+    Ok(Json(git::Git::open(git_root(&state)).search(query).await?))
 }
 
 async fn diff(
@@ -207,7 +144,11 @@ async fn diff(
     query: Result<Query<DiffQuery>, QueryRejection>,
 ) -> Result<Json<git::DiffResult>, git::Error> {
     let Query(query) = query.map_err(|error| git::Error::Invalid(error.body_text()))?;
-    read(state, move |repo| git::diff(&repo, query)).await
+    Ok(Json(git::Git::open(git_root(&state)).diff(query).await?))
+}
+
+fn git_root(state: &AppState) -> PathBuf {
+    state.repository.to_path_buf()
 }
 
 #[cfg(test)]
@@ -223,7 +164,10 @@ mod tests {
         )
         .unwrap()
         .0;
-        assert!(query.source == DiffSource::Worktree);
+        assert_eq!(
+            serde_json::to_value(query.source).unwrap(),
+            serde_json::json!("worktree")
+        );
         assert_eq!(query.revision, "HEAD");
         assert_eq!(query.path.as_deref(), Some("src/main.rs"));
         assert!(!query.stats_only);

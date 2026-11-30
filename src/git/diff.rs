@@ -1,0 +1,1133 @@
+use super::{Error, Git, command, file, types::*};
+use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use tokio::io::AsyncReadExt;
+
+/// `git diff --raw -z --abbrev=40` record: modes, object ids, letter, and paths.
+struct RawRecord {
+    old_oid: String,
+    new_oid: String,
+    letter: u8,
+    old_path: String,
+    new_path: String,
+}
+
+/// `git diff --numstat -z` record; `None` counts mark binary files.
+struct NumStat {
+    added: Option<usize>,
+    deleted: Option<usize>,
+    path: String,
+}
+
+/// One unmerged path, with the "ours" blob for unstaged comparisons.
+struct ConflictEntry {
+    path: String,
+    submodule: bool,
+    ours: Option<String>,
+}
+
+/// Per-file diff entry in path order, ready for the API result.
+struct DiffEntry {
+    path: String,
+    old_path: Option<String>,
+    status: &'static str,
+    additions: usize,
+    deletions: usize,
+    binary: bool,
+    too_large: bool,
+    /// `Some` for synthesized entries (untracked files); `None` for entries
+    /// whose patch text comes from the streamed `git diff` output.
+    patch: Option<String>,
+}
+
+impl DiffEntry {
+    fn file(&self) -> DiffFile {
+        DiffFile {
+            path: self.path.clone(),
+            old_path: self.old_path.clone(),
+            status: self.status,
+            additions: self.additions,
+            deletions: self.deletions,
+            binary: self.binary,
+            too_large: self.too_large,
+        }
+    }
+}
+
+fn zero_oid(oid: &str) -> bool {
+    !oid.is_empty() && oid.bytes().all(|byte| byte == b'0')
+}
+
+fn is_boundary(line: &[u8]) -> bool {
+    line.starts_with(b"diff ")
+}
+
+fn base_diff_args() -> Vec<String> {
+    [
+        "diff",
+        "--find-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-indent-heuristic",
+        "--no-color",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+/// Patch output guards the `a/`/`b/` prefixes against user configuration.
+fn strs(args: &[String]) -> Vec<&str> {
+    args.iter().map(String::as_str).collect()
+}
+
+/// Patch output guards the `a/`/`b/` prefixes against user configuration.
+fn patch_args(opts: &[String], positional: &[String]) -> Vec<String> {
+    opts.iter()
+        .cloned()
+        .chain([
+            "--patch".to_owned(),
+            "--src-prefix=a/".to_owned(),
+            "--dst-prefix=b/".to_owned(),
+        ])
+        .chain(positional.iter().cloned())
+        .collect()
+}
+
+/// Temporary file for one side of a buffer diff; removed when dropped.
+struct TempFile(std::path::PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn write_temp_file(bytes: &[u8]) -> Result<TempFile, Error> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = format!(
+        "gitto-diff-{}-{:x}",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+    );
+    let path = std::env::temp_dir().join(name);
+    tokio::fs::write(&path, bytes).await?;
+    Ok(TempFile(path))
+}
+
+impl Git {
+    pub async fn diff(&self, query: DiffQuery) -> Result<DiffResult, Error> {
+        if let Some(path) = &query.path {
+            super::validate_path(path, false)?;
+        }
+        if query.source == DiffSource::Commit {
+            return self.commit_diff(&query).await;
+        }
+        if self.is_bare().await? {
+            return Err(Error::NoWorktree);
+        }
+        self.worktree_diff(&query).await
+    }
+
+    /// Diff of one commit against its first parent (or the empty tree).
+    async fn commit_diff(&self, query: &DiffQuery) -> Result<DiffResult, Error> {
+        let Some(commit) = self.commit_at(&query.revision).await? else {
+            return Err(Error::NotFound("Repository has no commits".into()));
+        };
+        let parents = self
+            .capture(&["log", "-1", "--format=%P", "--end-of-options", &commit])
+            .await?;
+        let parents = std::str::from_utf8(parents.trim_ascii())
+            .map_err(|_| Error::Unsupported("Git commit parents are not UTF-8".into()))?;
+        let base = parents
+            .split(' ')
+            .find(|parent| !parent.is_empty())
+            .unwrap_or(super::types::EMPTY_TREE);
+        let opts = base_diff_args();
+        let mut positional = vec!["--end-of-options".to_owned(), base.to_owned(), commit];
+        if let Some(path) = &query.path {
+            positional.push("--".into());
+            positional.push(path.clone());
+        }
+        let tracked = self
+            .tracked_entries(&opts, &positional, &HashSet::new(), &[])
+            .await?;
+        let patch_args = patch_args(&opts, &positional);
+        self.build_result(
+            patch_args,
+            tracked,
+            Vec::new(),
+            query.stats_only,
+            HashSet::new(),
+        )
+        .await
+    }
+
+    /// Staged, unstaged, untracked, and worktree diffs, with untracked files
+    /// synthesized the way the previous libgit2 implementation printed them.
+    async fn worktree_diff(&self, query: &DiffQuery) -> Result<DiffResult, Error> {
+        let source = query.source;
+        let head = self.head_commit_id().await?;
+        let intent: Vec<String> = if matches!(
+            source,
+            DiffSource::Unstaged | DiffSource::Untracked | DiffSource::Worktree
+        ) {
+            self.intent_to_add_paths().await?
+        } else {
+            Vec::new()
+        };
+        let conflicts = if source == DiffSource::Untracked {
+            Vec::new()
+        } else {
+            self.conflict_entries().await?
+        };
+        let conflict_paths: HashSet<String> =
+            conflicts.iter().map(|entry| entry.path.clone()).collect();
+
+        let mut opts = base_diff_args();
+        let mut positional: Vec<String> = Vec::new();
+        match source {
+            DiffSource::Staged => {
+                opts.push("--cached".into());
+                positional.push(head.clone());
+            }
+            DiffSource::Worktree => positional.push(head.clone()),
+            DiffSource::Unstaged | DiffSource::Untracked => {}
+            DiffSource::Commit => unreachable!("handled by commit_diff"),
+        }
+        if let Some(path) = &query.path {
+            positional.push("--".into());
+            positional.push(path.clone());
+        }
+
+        let tracked = if source == DiffSource::Untracked {
+            Vec::new()
+        } else {
+            self.tracked_entries(&opts, &positional, &conflict_paths, &intent)
+                .await?
+        };
+        let synthesized = if matches!(source, DiffSource::Worktree | DiffSource::Untracked) {
+            self.synthesized_untracked(&intent, query.path.as_deref())
+                .await?
+        } else {
+            Vec::new()
+        };
+
+        let mut skippable = conflict_paths.clone();
+        skippable.extend(intent.iter().cloned());
+        let mut result = self
+            .build_result(
+                if tracked.is_empty() {
+                    Vec::new()
+                } else {
+                    patch_args(&opts, &positional)
+                },
+                tracked,
+                synthesized,
+                query.stats_only,
+                skippable,
+            )
+            .await?;
+        if !result.truncated && matches!(source, DiffSource::Unstaged | DiffSource::Worktree) {
+            self.append_conflicts(
+                &conflicts,
+                &head,
+                query.path.as_deref(),
+                source == DiffSource::Worktree,
+                query.stats_only,
+                &mut result,
+            )
+            .await?;
+        }
+        Ok(result)
+    }
+
+    /// `git diff --raw` and `--numstat` for one diff, zipped positionally, with
+    /// sizes resolved from a single batch check and the worktree. `opts` are
+    /// the diff options and `positional` the revisions and pathspec.
+    async fn tracked_entries(
+        &self,
+        opts: &[String],
+        positional: &[String],
+        conflicts: &HashSet<String>,
+        intent: &[String],
+    ) -> Result<Vec<DiffEntry>, Error> {
+        let mut raw_args: Vec<&str> = opts.iter().map(String::as_str).collect();
+        raw_args.extend(["--raw", "-z", "--abbrev=40"]);
+        raw_args.extend(positional.iter().map(String::as_str));
+        let raw = self.capture(&raw_args).await?;
+        let mut numstat_args: Vec<&str> = opts.iter().map(String::as_str).collect();
+        numstat_args.extend(["--numstat", "-z"]);
+        numstat_args.extend(positional.iter().map(String::as_str));
+        let numstat = self.capture(&numstat_args).await?;
+        let records = parse_raw_records(&raw)?;
+        let stats = parse_numstat(&numstat)?;
+        if records.len() != stats.len() {
+            return Err(Error::Unsupported("Git diff output is inconsistent".into()));
+        }
+
+        struct Pending {
+            entry: DiffEntry,
+            old_oid: String,
+            new_oid: String,
+        }
+        let mut pending: Vec<Pending> = Vec::new();
+        for (record, stat) in records.into_iter().zip(stats) {
+            if record.new_path != stat.path {
+                return Err(Error::Unsupported("Git diff output is inconsistent".into()));
+            }
+            if record.letter == b'U'
+                || conflicts.contains(&record.new_path)
+                || conflicts.contains(&record.old_path)
+                || intent.iter().any(|path| path == &record.new_path)
+            {
+                continue;
+            }
+            let (status, renamed) = match record.letter {
+                b'A' => ("added", false),
+                b'D' => ("deleted", false),
+                b'M' => ("modified", false),
+                b'T' => ("typechange", false),
+                b'C' => ("copied", true),
+                b'R' => ("renamed", true),
+                _ => return Err(Error::Unsupported("Unsupported Git diff status".into())),
+            };
+            pending.push(Pending {
+                entry: DiffEntry {
+                    old_path: renamed.then_some(record.old_path),
+                    path: record.new_path,
+                    status,
+                    additions: stat.added.unwrap_or(0),
+                    deletions: stat.deleted.unwrap_or(0),
+                    binary: stat.added.is_none(),
+                    too_large: false,
+                    patch: None,
+                },
+                old_oid: record.old_oid,
+                new_oid: record.new_oid,
+            });
+        }
+
+        let oids: HashSet<String> = pending
+            .iter()
+            .flat_map(|item| [&item.old_oid, &item.new_oid])
+            .filter(|oid| !zero_oid(oid))
+            .cloned()
+            .collect();
+        let sizes = self.object_sizes(oids).await?;
+        let mut entries = Vec::with_capacity(pending.len());
+        for Pending {
+            mut entry,
+            old_oid,
+            new_oid,
+        } in pending
+        {
+            let old_size = if zero_oid(&old_oid) {
+                0
+            } else {
+                sizes.get(&old_oid).copied().unwrap_or(0)
+            };
+            let new_size = if zero_oid(&new_oid) {
+                self.worktree_size(&entry.path).await?
+            } else {
+                sizes.get(&new_oid).copied().unwrap_or(0)
+            };
+            entry.too_large = !entry.binary
+                && entry.additions + entry.deletions > 0
+                && (old_size > MAX_CONTENT as u64 || new_size > MAX_CONTENT as u64);
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
+    /// Sizes for explicit object ids from one `cat-file --batch-check`.
+    async fn object_sizes(&self, oids: HashSet<String>) -> Result<HashMap<String, u64>, Error> {
+        if oids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut stdin = Vec::new();
+        for oid in &oids {
+            stdin.extend_from_slice(oid.as_bytes());
+            stdin.push(0);
+        }
+        let output = self
+            .output_with_stdin(
+                &["cat-file", "--batch-check", "-z", "--buffer"],
+                stdin,
+                &[0],
+            )
+            .await?;
+        parse_batch_check(&output.stdout)
+    }
+
+    /// Worktree file size; missing files count as empty.
+    async fn worktree_size(&self, path: &str) -> Result<u64, Error> {
+        match tokio::fs::symlink_metadata(self.root().join(path)).await {
+            Ok(metadata) => Ok(metadata.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Untracked worktree files (plus intent-to-add ones) as synthesized
+    /// additions, matching the patch shape the libgit2 implementation printed.
+    async fn synthesized_untracked(
+        &self,
+        intent: &[String],
+        path_filter: Option<&str>,
+    ) -> Result<Vec<DiffEntry>, Error> {
+        let output = self
+            .output(&["ls-files", "-z", "--others", "--exclude-standard"])
+            .await?;
+        if !output.ok() {
+            return Err(command::failure(&output.stderr));
+        }
+        let mut paths: Vec<String> = output
+            .stdout
+            .split(|&byte| byte == 0)
+            .filter(|record| !record.is_empty())
+            .map(|path| super::utf8(path).map(str::to_owned))
+            .collect::<Result<_, _>>()?;
+        paths.extend(intent.iter().cloned());
+        paths.sort();
+        paths.dedup();
+
+        let mut entries = Vec::new();
+        for path in paths {
+            if path_filter.is_some_and(|filter| filter != path) {
+                continue;
+            }
+            super::validate_path(&path, false)?;
+            let full = self.root().join(&path);
+            let metadata = tokio::fs::symlink_metadata(&full).await?;
+            let (mode, target): (u32, Option<Vec<u8>>) = if metadata.file_type().is_symlink() {
+                let target = tokio::fs::read_link(&full).await?;
+                let target = super::path_text(&target)?.as_bytes().to_vec();
+                (0o120000, Some(target))
+            } else if !metadata.is_file() {
+                return Err(Error::Invalid("Expected a regular file or symlink".into()));
+            } else {
+                #[cfg(unix)]
+                let executable = metadata.permissions().mode() & 0o111 != 0;
+                #[cfg(not(unix))]
+                let executable = false;
+                (if executable { 0o100755 } else { 0o100644 }, None)
+            };
+            let size = target
+                .as_ref()
+                .map_or(metadata.len(), |bytes| bytes.len() as u64);
+            let mut bytes = Vec::new();
+            match &target {
+                Some(target) => bytes = target.clone(),
+                None => {
+                    tokio::fs::File::open(&full)
+                        .await?
+                        .take(MAX_CONTENT as u64 + 1)
+                        .read_to_end(&mut bytes)
+                        .await?;
+                }
+            }
+            let binary = file::binary_content(&bytes);
+            let too_large = !binary && size > MAX_CONTENT as u64;
+            let text = if !binary && size <= MAX_CONTENT as u64 {
+                match String::from_utf8(bytes.clone()) {
+                    Ok(text) => Some(text),
+                    Err(_) => {
+                        return Err(Error::Unsupported("Diff text is not UTF-8".into()));
+                    }
+                }
+            } else {
+                None
+            };
+            let additions = text
+                .as_ref()
+                .map_or(0, |text| text.split_inclusive('\n').count());
+            let patch = if too_large {
+                String::new()
+            } else if binary {
+                binary_untracked_patch(&path, mode, &bytes)
+            } else {
+                text_untracked_patch(&path, mode, &bytes, text.as_deref().unwrap_or_default())
+            };
+            entries.push(DiffEntry {
+                path,
+                old_path: None,
+                status: "untracked",
+                additions,
+                deletions: 0,
+                binary,
+                too_large,
+                patch: Some(patch),
+            });
+        }
+        Ok(entries)
+    }
+
+    /// Unmerged index paths, keeping the "ours" blob for unstaged comparisons.
+    async fn conflict_entries(&self) -> Result<Vec<ConflictEntry>, Error> {
+        let output = self.output(&["ls-files", "-z", "-u"]).await?;
+        if !output.ok() {
+            return Err(command::failure(&output.stderr));
+        }
+        let entries = file::parse_index_entries(&output.stdout)?;
+        Ok(file::group_conflicts(entries)
+            .into_iter()
+            .map(|group| ConflictEntry {
+                ours: group
+                    .stages
+                    .iter()
+                    .find(|entry| entry.stage == 2)
+                    .map(|entry| entry.oid.clone()),
+                path: group.path,
+                submodule: group.submodule,
+            })
+            .collect())
+    }
+
+    /// Stream `git diff -p` and assemble files and patch text in path order,
+    /// enforcing the global patch size limit before buffering content.
+    async fn build_result(
+        &self,
+        patch_args: Vec<String>,
+        tracked: Vec<DiffEntry>,
+        synthesized: Vec<DiffEntry>,
+        stats_only: bool,
+        skippable: HashSet<String>,
+    ) -> Result<DiffResult, Error> {
+        let merged = merge_entries(tracked, synthesized);
+        let mut result = DiffResult {
+            patch: String::new(),
+            files: Vec::new(),
+            truncated: false,
+        };
+        if stats_only {
+            result.files = merged.iter().map(DiffEntry::file).collect();
+            return Ok(result);
+        }
+        let mut stream = if patch_args.is_empty() {
+            None
+        } else {
+            Some(self.stream(&strs(&patch_args)).await?)
+        };
+        let mut truncated = false;
+        for entry in &merged {
+            if truncated {
+                break;
+            }
+            result.files.push(entry.file());
+            match &entry.patch {
+                Some(text) => {
+                    for line in text.split_inclusive('\n') {
+                        if !append_patch_line(&mut result, line.as_bytes())? {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    // stats_only never reads patch sections.
+                    let Some(stream) = stream.as_mut() else {
+                        continue;
+                    };
+                    let Some((header, old_path, new_path)) =
+                        next_git_section(stream, &skippable).await?
+                    else {
+                        return Err(Error::Unsupported("Git diff output is inconsistent".into()));
+                    };
+                    let expected_old = entry.old_path.as_deref().unwrap_or(&entry.path);
+                    if new_path != entry.path || old_path != expected_old {
+                        return Err(Error::Unsupported("Git diff output is inconsistent".into()));
+                    }
+                    if entry.too_large {
+                        discard_section(stream).await?;
+                        continue;
+                    }
+                    if !append_patch_line(&mut result, &header)? {
+                        truncated = true;
+                        break;
+                    }
+                    loop {
+                        let Some(line) = stream.next_line().await? else {
+                            break;
+                        };
+                        if is_boundary(&line) {
+                            stream.push_back(line);
+                            break;
+                        }
+                        if !append_patch_line(&mut result, &line)? {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if result.truncated {
+                truncated = true;
+            }
+        }
+        if let Some(stream) = stream.filter(|_| !truncated) {
+            stream.wait_ok(&[0]).await?;
+        }
+        // A dropped stream cancels the running git process.
+        Ok(result)
+    }
+
+    /// Conflict files compared through `git diff --no-index` on temporary
+    /// copies, capped by `MAX_CONTENT` before any full load.
+    async fn append_conflicts(
+        &self,
+        conflicts: &[ConflictEntry],
+        head: &str,
+        path_filter: Option<&str>,
+        compare_head: bool,
+        stats_only: bool,
+        result: &mut DiffResult,
+    ) -> Result<(), Error> {
+        for conflict in conflicts {
+            if path_filter.is_some_and(|filter| filter != conflict.path) {
+                continue;
+            }
+            let path = conflict.path.clone();
+            if conflict.submodule {
+                result.files.push(DiffFile {
+                    path,
+                    old_path: None,
+                    status: "submodule-conflicted",
+                    additions: 0,
+                    deletions: 0,
+                    binary: true,
+                    too_large: false,
+                });
+                continue;
+            }
+            let mut entry = DiffFile {
+                path: path.clone(),
+                old_path: None,
+                status: "conflicted",
+                additions: 0,
+                deletions: 0,
+                binary: false,
+                too_large: false,
+            };
+            let old = if compare_head {
+                self.cat_blob(&format!("{head}:{path}"), MAX_CONTENT)
+                    .await?
+            } else {
+                match &conflict.ours {
+                    Some(oid) => self.cat_blob(oid, MAX_CONTENT).await?,
+                    None => None,
+                }
+            };
+            let new = match self.worktree_file(&path, true).await {
+                Ok(new) => Some(new),
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            if old
+                .as_ref()
+                .is_some_and(|(size, _)| *size > MAX_CONTENT as u64)
+                || new.as_ref().is_some_and(|new| new.kind == "tooLarge")
+            {
+                entry.too_large = true;
+                result.files.push(entry);
+                continue;
+            }
+            let old_binary = old
+                .as_ref()
+                .and_then(|(_, content)| content.as_deref())
+                .is_some_and(file::binary_content);
+            entry.binary = new.as_ref().is_some_and(|new| new.kind != "text") || old_binary;
+            if entry.binary {
+                result.files.push(entry);
+                continue;
+            }
+            let old_bytes = old.and_then(|(_, content)| content).unwrap_or_default();
+            let new_bytes: Vec<u8> = new
+                .as_ref()
+                .and_then(|new| new.content.as_deref())
+                .unwrap_or_default()
+                .as_bytes()
+                .to_vec();
+            let additions = self
+                .buffer_diff(
+                    &path,
+                    &old_bytes,
+                    &new_bytes,
+                    new.is_some(),
+                    !stats_only,
+                    result,
+                )
+                .await?;
+            entry.additions = additions.0;
+            entry.deletions = additions.1;
+            result.files.push(entry);
+            if result.truncated {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Unified diff of two in-memory sides through temporary files; returns the
+    /// line statistics and appends the patch when `append` is set.
+    async fn buffer_diff(
+        &self,
+        path: &str,
+        old_bytes: &[u8],
+        new_bytes: &[u8],
+        new_exists: bool,
+        append: bool,
+        result: &mut DiffResult,
+    ) -> Result<(usize, usize), Error> {
+        let old = write_temp_file(old_bytes).await?;
+        let old_path = old.0.to_string_lossy().into_owned();
+        // Use the real worktree file when possible so the patch shows the
+        // actual path; otherwise diff a temporary copy.
+        let real_new = new_exists
+            && tokio::fs::symlink_metadata(self.root().join(path))
+                .await
+                .map(|metadata| metadata.is_file())
+                .unwrap_or(false);
+        let (new_path, _new_temp) = if real_new {
+            (path.to_owned(), None)
+        } else {
+            let temp = write_temp_file(new_bytes).await?;
+            (temp.0.to_string_lossy().into_owned(), Some(temp))
+        };
+        let args = [
+            "diff",
+            "--no-index",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-indent-heuristic",
+            "--no-color",
+            old_path.as_str(),
+            new_path.as_str(),
+        ];
+        let mut stream = self.stream(&args).await?;
+        let mut additions = 0;
+        let mut deletions = 0;
+        while let Some(line) = stream.next_line().await? {
+            if let Some((added, deleted)) = parse_hunk_header(&line) {
+                additions += added;
+                deletions += deleted;
+            }
+            if append && !append_patch_line(result, &line)? {
+                result.truncated = true;
+                break;
+            }
+        }
+        if !result.truncated {
+            // `diff --no-index` reports differences with exit status 1.
+            stream.wait_ok(&[0, 1]).await?;
+        }
+        Ok((additions, deletions))
+    }
+}
+
+/// Interleave two path-sorted entry lists.
+fn merge_entries(tracked: Vec<DiffEntry>, synthesized: Vec<DiffEntry>) -> Vec<DiffEntry> {
+    let mut tracked = tracked.into_iter().peekable();
+    let mut synthesized = synthesized.into_iter().peekable();
+    let mut merged = Vec::with_capacity(tracked.size_hint().0 + synthesized.size_hint().0);
+    loop {
+        match (tracked.peek(), synthesized.peek()) {
+            (Some(tracked), Some(synthetic)) if tracked.path > synthetic.path => {
+                merged.push(synthesized.next().expect("peeked"));
+            }
+            (Some(_), _) => merged.push(tracked.next().expect("peeked")),
+            (None, Some(_)) => merged.push(synthesized.next().expect("peeked")),
+            (None, None) => break,
+        }
+    }
+    merged
+}
+
+/// Parse `--raw -z` records: `:<mode> <mode> <oid> <oid> <letter><score>` plus
+/// the old path and, for renames and copies, the new path.
+fn parse_raw_records(output: &[u8]) -> Result<Vec<RawRecord>, Error> {
+    let mut tokens = output
+        .split(|&byte| byte == 0)
+        .filter(|token| !token.is_empty());
+    let mut records = Vec::new();
+    while let Some(meta) = tokens.next() {
+        let meta = meta.strip_prefix(b":").unwrap_or(meta);
+        let mut fields = meta.rsplitn(2, |&byte| byte == b' ');
+        let letter = fields
+            .next()
+            .and_then(|letter| letter.first().copied())
+            .ok_or_else(|| Error::Unsupported("Git diff raw output is malformed".into()))?;
+        // `:<old mode> <new mode> <old oid> <new oid> <letter><score>`
+        let parts: Vec<&[u8]> = fields
+            .next()
+            .unwrap_or_default()
+            .split(|&byte| byte == b' ')
+            .collect();
+        if parts.len() != 4 {
+            return Err(Error::Unsupported(
+                "Git diff raw output is malformed".into(),
+            ));
+        }
+        let (old_oid, new_oid) = (parts[2], parts[3]);
+        let old_path = tokens
+            .next()
+            .ok_or_else(|| Error::Unsupported("Git diff raw output is malformed".into()))?;
+        let renamed = matches!(letter, b'R' | b'C');
+        let new_path = if renamed {
+            tokens
+                .next()
+                .ok_or_else(|| Error::Unsupported("Git diff raw output is malformed".into()))?
+        } else {
+            old_path
+        };
+        records.push(RawRecord {
+            old_oid: super::utf8(old_oid)?.to_owned(),
+            new_oid: super::utf8(new_oid)?.to_owned(),
+            letter,
+            old_path: super::utf8(old_path)?.to_owned(),
+            new_path: super::utf8(new_path)?.to_owned(),
+        });
+    }
+    Ok(records)
+}
+
+/// Parse `cat-file --batch-check` lines: `<oid> <type> <size>`, with
+/// `<oid> missing` for absent objects.
+fn parse_batch_check(output: &[u8]) -> Result<HashMap<String, u64>, Error> {
+    let mut sizes = HashMap::new();
+    for line in output.split(|&byte| byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.rsplitn(3, |&byte| byte == b' ');
+        let size = fields.next().unwrap_or_default();
+        let object_type = fields.next().unwrap_or_default();
+        let oid = fields.next().unwrap_or_default();
+        if object_type == b"missing" {
+            continue;
+        }
+        sizes.insert(
+            super::utf8(oid)?.to_owned(),
+            std::str::from_utf8(size)
+                .map_err(|_| Error::Unsupported("Git object size is not UTF-8".into()))?
+                .parse()
+                .map_err(|_| Error::Unsupported("Git object size is malformed".into()))?,
+        );
+    }
+    Ok(sizes)
+}
+
+/// Parse `--numstat -z` records; renames carry an empty display field between
+/// the counts and the original path.
+fn parse_numstat(output: &[u8]) -> Result<Vec<NumStat>, Error> {
+    let mut tokens = output.split(|&byte| byte == 0);
+    let mut stats = Vec::new();
+    while let Some(record) = tokens.next() {
+        if record.is_empty() {
+            break;
+        }
+        let mut fields = record.splitn(3, |&byte| byte == b'\t');
+        let added = count(fields.next().unwrap_or_default())?;
+        let deleted = count(fields.next().unwrap_or_default())?;
+        let path = fields.next().unwrap_or_default();
+        let path = if path.is_empty() {
+            tokens
+                .next()
+                .ok_or_else(|| Error::Unsupported("Git diff numstat output is malformed".into()))?;
+            tokens
+                .next()
+                .ok_or_else(|| Error::Unsupported("Git diff numstat output is malformed".into()))?
+        } else {
+            path
+        };
+        stats.push(NumStat {
+            added,
+            deleted,
+            path: super::utf8(path)?.to_owned(),
+        });
+    }
+    Ok(stats)
+}
+
+fn count(field: &[u8]) -> Result<Option<usize>, Error> {
+    if field == b"-" {
+        return Ok(None);
+    }
+    Ok(Some(
+        std::str::from_utf8(field)
+            .map_err(|_| Error::Unsupported("Git diff numstat output is not UTF-8".into()))?
+            .parse()
+            .map_err(|_| Error::Unsupported("Git diff numstat output is malformed".into()))?,
+    ))
+}
+
+/// Advance to the next regular `diff --git` section, skipping combined
+/// sections of unmerged paths and sections of filtered entries.
+async fn next_git_section(
+    stream: &mut command::LineStream,
+    skippable: &HashSet<String>,
+) -> Result<Option<(Vec<u8>, String, String)>, Error> {
+    loop {
+        let Some(line) = stream.next_line().await? else {
+            return Ok(None);
+        };
+        if !is_boundary(&line) {
+            continue;
+        }
+        if !line.starts_with(b"diff --git ") {
+            // Combined `diff --cc` sections of unmerged paths.
+            discard_section(stream).await?;
+            continue;
+        }
+        let Some((old_path, new_path)) = parse_diff_git_header(&line) else {
+            return Err(Error::Unsupported("Git diff output is malformed".into()));
+        };
+        if skippable.contains(&new_path) || skippable.contains(&old_path) {
+            discard_section(stream).await?;
+            continue;
+        }
+        return Ok(Some((line, old_path, new_path)));
+    }
+}
+
+/// Discard the body of the current section, stopping before the next header.
+async fn discard_section(stream: &mut command::LineStream) -> Result<(), Error> {
+    while let Some(line) = stream.next_line().await? {
+        if is_boundary(&line) {
+            stream.push_back(line);
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Extract the old and new paths from a `diff --git` header; Git quotes only
+/// the sides that need escaping, so raw sides may contain spaces.
+fn parse_diff_git_header(line: &[u8]) -> Option<(String, String)> {
+    let rest = line
+        .strip_prefix(b"diff --git ")?
+        .strip_suffix(b"\n")
+        .unwrap_or(line.strip_prefix(b"diff --git ")?);
+    let (first, second) = split_header_sides(rest)?;
+    let old_path = strip_prefix_path(&first, b"a/")?;
+    let new_path = strip_prefix_path(&second, b"b/")?;
+    Some((old_path, new_path))
+}
+
+fn split_header_sides(rest: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if rest.starts_with(b"\"") {
+        let (first, consumed) = unquote(rest)?;
+        let second = unquote(rest[consumed..].trim_ascii_start()).map(|(second, _)| second)?;
+        return Some((first, second));
+    }
+    if let Some(quote) = rest.iter().position(|&byte| byte == b'"') {
+        // A raw side (which cannot contain quotes) followed by a quoted side.
+        let first = rest[..quote].trim_ascii_end();
+        let second = unquote(&rest[quote..]).map(|(second, _)| second)?;
+        return Some((first.to_vec(), second));
+    }
+    // Both sides raw; the split point is the last space before a `b/` side.
+    for index in (0..rest.len()).rev() {
+        if rest[index] != b' ' {
+            continue;
+        }
+        let (first, second) = (&rest[..index], &rest[index + 1..]);
+        if first.starts_with(b"a/") && second.starts_with(b"b/") {
+            return Some((first.to_vec(), second.to_vec()));
+        }
+    }
+    None
+}
+
+/// Parse a C-quoted string, returning the unescaped bytes and consumed length.
+fn unquote(input: &[u8]) -> Option<(Vec<u8>, usize)> {
+    if input.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut index = 1;
+    while index < input.len() {
+        let byte = input[index];
+        index += 1;
+        match byte {
+            b'"' => return Some((out, index)),
+            b'\\' => {
+                let escape = *input.get(index)?;
+                index += 1;
+                let unescaped = match escape {
+                    b'a' => 0x07,
+                    b'b' => 0x08,
+                    b'f' => 0x0c,
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'v' => 0x0b,
+                    b'0'..=b'7' => {
+                        let mut value = escape - b'0';
+                        for _ in 0..2 {
+                            let digit = *input.get(index)?;
+                            if !digit.is_ascii_digit() || digit > b'7' {
+                                break;
+                            }
+                            value = value * 8 + (digit - b'0');
+                            index += 1;
+                        }
+                        value
+                    }
+                    other => other,
+                };
+                out.push(unescaped);
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn strip_prefix_path(path: &[u8], prefix: &[u8]) -> Option<String> {
+    let path = path.strip_prefix(prefix)?;
+    super::utf8(path).ok().map(str::to_owned)
+}
+
+/// Unified diff body of a new file, in the shape libgit2 printed.
+fn text_untracked_patch(path: &str, mode: u32, bytes: &[u8], text: &str) -> String {
+    let mut patch = format!(
+        "diff --git a/{path} b/{path}\nnew file mode {mode:06o}\nindex 0000000..{}\n",
+        blob_hash(bytes)
+    );
+    patch.push_str("--- /dev/null\n");
+    patch.push_str(&format!("+++ b/{path}\n"));
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    if lines.is_empty() {
+        return patch;
+    }
+    let count = lines.len();
+    patch.push_str(&format!(
+        "@@ -0,0 +1{}\n",
+        if count == 1 {
+            String::new()
+        } else {
+            format!(",{count}")
+        }
+    ));
+    for line in &lines {
+        patch.push('+');
+        patch.push_str(line);
+    }
+    if !lines[count - 1].ends_with('\n') {
+        patch.push_str("\n\\ No newline at end of file\n");
+    }
+    patch
+}
+
+fn binary_untracked_patch(path: &str, mode: u32, bytes: &[u8]) -> String {
+    format!(
+        "diff --git a/{path} b/{path}\nnew file mode {mode:06o}\nindex 0000000..{}\nBinary files /dev/null and b/{path} differ\n",
+        blob_hash(bytes)
+    )
+}
+
+/// Abbreviated Git blob hash of the file content.
+fn blob_hash(bytes: &[u8]) -> String {
+    let mut blob = format!("blob {}\0", bytes.len()).into_bytes();
+    blob.extend_from_slice(bytes);
+    let digest = sha1(&blob);
+    digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()[..7]
+        .to_owned()
+}
+
+/// SHA-1 for blob hashes (no external dependency needed for this one use).
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut state = [
+        0x67452301u32,
+        0xefcdab89,
+        0x98badcfe,
+        0x10325476,
+        0xc3d2e1f0,
+    ];
+    let mut message = data.to_vec();
+    let bit_length = (data.len() as u64) * 8;
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_length.to_be_bytes());
+    for chunk in message.chunks(64) {
+        let mut words = [0u32; 80];
+        for (index, word) in chunk.chunks(4).enumerate() {
+            words[index] = u32::from_be_bytes(word.try_into().expect("4 bytes"));
+        }
+        for index in 16..80 {
+            words[index] =
+                (words[index - 3] ^ words[index - 8] ^ words[index - 14] ^ words[index - 16])
+                    .rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = state;
+        for (index, word) in words.iter().enumerate() {
+            let (f, k) = match index {
+                0..=19 => ((b & c) | (!b & d), 0x5a827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
+                _ => (b ^ c ^ d, 0xca62c1d6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+    }
+    let mut digest = [0u8; 20];
+    for (index, word) in state.iter().enumerate() {
+        digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+/// Append one patch line, stopping at the global size limit.
+fn append_patch_line(result: &mut DiffResult, line: &[u8]) -> Result<bool, Error> {
+    let text = std::str::from_utf8(line)
+        .map_err(|_| Error::Unsupported("Diff text is not UTF-8".into()))?;
+    if result.patch.len() + text.len() > MAX_CONTENT {
+        result.truncated = true;
+        return Ok(false);
+    }
+    result.patch.push_str(text);
+    Ok(true)
+}
+
+/// Line counts from a hunk header (`@@ -a[,b] +c[,d] @@`).
+fn parse_hunk_header(line: &[u8]) -> Option<(usize, usize)> {
+    let line = std::str::from_utf8(line).ok()?;
+    let rest = line.strip_prefix("@@ -")?;
+    let (old_part, rest) = rest.split_once(' ')?;
+    let (new_part, _) = rest.split_once(" @")?;
+    // The old range's dash was consumed with the `@@ -` prefix.
+    let (additions, deletions) = (
+        range_count(new_part.strip_prefix('+')?),
+        range_count(old_part),
+    );
+    Some((additions, deletions))
+}
+
+fn range_count(range: &str) -> usize {
+    match range.split_once(',') {
+        Some((_, count)) => count.parse().unwrap_or(0),
+        None => 1,
+    }
+}

@@ -1,0 +1,267 @@
+use super::{Error, Git};
+use std::process::Stdio;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+/// One completed `git` invocation.
+pub(crate) struct Output {
+    pub status: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+impl Output {
+    pub fn ok(&self) -> bool {
+        self.status == 0
+    }
+}
+
+fn plain_message(stderr: &str) -> String {
+    stderr
+        .trim()
+        .lines()
+        .last()
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+/// Map an unexpected `git` failure to an error; unexpected failures are 500s.
+pub(crate) fn failure(stderr: &str) -> Error {
+    Error::Git(plain_message(stderr))
+}
+
+/// Revision resolution failures: ambiguous input is a request error, missing
+/// revisions act like missing resources.
+pub(crate) fn classify_revision(stderr: &str) -> Error {
+    let message = plain_message(stderr);
+    if stderr.contains("ambiguous argument") {
+        Error::Invalid(message)
+    } else {
+        Error::NotFound(message)
+    }
+}
+
+/// Pipelines shared by the capture helpers: read stdout and stderr concurrently
+/// so a large child output cannot deadlock on full pipes.
+struct Pipes {
+    stdout: BufReader<tokio::process::ChildStdout>,
+    stderr: tokio::task::JoinHandle<String>,
+}
+
+async fn pipes(child: &mut tokio::process::Child) -> Pipes {
+    let stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
+    let stderr = child.stderr.take().expect("stderr is piped");
+    Pipes {
+        stdout,
+        stderr: tokio::spawn(async move {
+            let mut bytes = Vec::new();
+            let mut pipe = stderr;
+            let _ = pipe.read_to_end(&mut bytes).await;
+            String::from_utf8_lossy(&bytes).into_owned()
+        }),
+    }
+}
+
+impl Git {
+    /// Build one read-only `git` invocation in the repository.
+    fn command(&self, args: &[&str]) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new("git");
+        command
+            .arg("-c")
+            .arg("core.quotepath=false")
+            .args(args)
+            .current_dir(self.root())
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
+
+    /// Run `git` and collect its output; nonzero exits are the caller's problem.
+    pub(crate) async fn output(&self, args: &[&str]) -> Result<Output, Error> {
+        let mut child = self.command(args).spawn()?;
+        let mut pipes = pipes(&mut child).await;
+        let mut stdout = Vec::new();
+        pipes.stdout.read_to_end(&mut stdout).await?;
+        let status = child.wait().await?;
+        Ok(Output {
+            status: status.code().unwrap_or(-1),
+            stdout,
+            stderr: pipes.stderr.await.unwrap_or_default(),
+        })
+    }
+
+    /// Run `git` expecting success; failures become `Error::Git`.
+    pub(crate) async fn capture(&self, args: &[&str]) -> Result<Vec<u8>, Error> {
+        let output = self.output(args).await?;
+        if output.ok() {
+            Ok(output.stdout)
+        } else {
+            Err(failure(&output.stderr))
+        }
+    }
+
+    /// Run `git`, feed `stdin`, and collect its output; `ok` statuses count as
+    /// success (batch commands report missing objects on stdout instead).
+    pub(crate) async fn output_with_stdin(
+        &self,
+        args: &[&str],
+        stdin: Vec<u8>,
+        ok: &[i32],
+    ) -> Result<Output, Error> {
+        let mut command = self.command(args);
+        command.stdin(Stdio::piped());
+        let mut child = command.spawn()?;
+        let mut pipes = pipes(&mut child).await;
+        let mut stdin_pipe = child.stdin.take().expect("stdin is piped");
+        let write_task = tokio::spawn(async move {
+            let _ = stdin_pipe.write_all(&stdin).await;
+            let _ = stdin_pipe.flush().await;
+        });
+        let mut stdout = Vec::new();
+        pipes.stdout.read_to_end(&mut stdout).await?;
+        write_task.await.unwrap_or_default();
+        let status = child.wait().await?;
+        let output = Output {
+            status: status.code().unwrap_or(-1),
+            stdout,
+            stderr: pipes.stderr.await.unwrap_or_default(),
+        };
+        if ok.contains(&output.status) {
+            Ok(output)
+        } else {
+            Err(failure(&output.stderr))
+        }
+    }
+
+    /// Spawn `git` for incremental line-by-line consumption of stdout. Dropping
+    /// the stream cancels the process (`kill_on_drop`).
+    pub(crate) async fn stream(&self, args: &[&str]) -> Result<LineStream, Error> {
+        let mut child = self.command(args).spawn()?;
+        let reader = BufReader::new(child.stdout.take().expect("stdout is piped"));
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let stderr = tokio::spawn(async move {
+            let mut bytes = Vec::new();
+            let mut pipe = stderr;
+            let _ = pipe.read_to_end(&mut bytes).await;
+            String::from_utf8_lossy(&bytes).into_owned()
+        });
+        Ok(LineStream {
+            child,
+            reader,
+            stderr,
+            pending: None,
+        })
+    }
+
+    /// `git cat-file --batch` for one object spec: the size is always reported,
+    /// and content is only read when it fits `max`; larger objects cancel the
+    /// process instead of allocating. `None` for specs that do not resolve to a
+    /// blob.
+    pub(crate) async fn cat_blob(
+        &self,
+        spec: &str,
+        max: usize,
+    ) -> Result<Option<(u64, Option<Vec<u8>>)>, Error> {
+        let mut command = self.command(&["cat-file", "--batch"]);
+        command.stdin(Stdio::piped());
+        let mut child = command.spawn()?;
+        let mut pipes = pipes(&mut child).await;
+        {
+            let mut stdin_pipe = child.stdin.take().expect("stdin is piped");
+            stdin_pipe.write_all(spec.as_bytes()).await?;
+            stdin_pipe.write_all(b"\n").await?;
+            stdin_pipe.flush().await?;
+        }
+        let mut header = String::new();
+        pipes.stdout.read_line(&mut header).await?;
+        // `cat-file --batch` echoes the resolved object id, not the spec, and
+        // reports missing objects as `<spec> missing`.
+        let mut fields = header.trim_end().split(' ');
+        let resolves = fields.next().is_some() && fields.next() == Some("blob");
+        let size: Option<u64> = fields.next().and_then(|size| size.parse().ok());
+        let Some(size) = size.filter(|_| resolves) else {
+            let _ = child.kill().await;
+            child.wait().await?;
+            return Ok(None);
+        };
+        if size > max as u64 {
+            let _ = child.kill().await;
+            child.wait().await?;
+            return Ok(Some((size, None)));
+        }
+        let mut content = vec![0; size as usize];
+        pipes.stdout.read_exact(&mut content).await?;
+        let status = child.wait().await?;
+        if status.code() != Some(0) {
+            return Err(Error::Unsupported("Git object could not be read".into()));
+        }
+        Ok(Some((size, Some(content))))
+    }
+}
+
+/// Incremental stdout reader for one spawned `git` process.
+pub(crate) struct LineStream {
+    child: tokio::process::Child,
+    reader: BufReader<tokio::process::ChildStdout>,
+    stderr: tokio::task::JoinHandle<String>,
+    pending: Option<Vec<u8>>,
+}
+
+impl LineStream {
+    /// Next stdout line (bytes include the newline); `None` at end of stream.
+    pub(crate) async fn next_line(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        if let Some(line) = self.pending.take() {
+            return Ok(Some(line));
+        }
+        let mut line = Vec::new();
+        if self.reader.read_until(b'\n', &mut line).await? == 0 {
+            return Ok(None);
+        }
+        Ok(Some(line))
+    }
+
+    /// Put back one line, making it the next one returned.
+    pub(crate) fn push_back(&mut self, line: Vec<u8>) {
+        self.pending = Some(line);
+    }
+
+    /// Wait for the process to finish; statuses outside `ok` are failures
+    /// (for example `diff --no-index` reports differences with exit 1).
+    pub(crate) async fn wait_ok(mut self, ok: &[i32]) -> Result<(), Error> {
+        let status = self.child.wait().await?;
+        let stderr = self.stderr.await.unwrap_or_default();
+        if !ok.contains(&status.code().unwrap_or(-1)) {
+            return Err(failure(&stderr));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revision_failures_split_between_ambiguous_and_missing() {
+        assert!(matches!(
+            classify_revision("fatal: ambiguous argument 'x': unknown revision"),
+            Error::Invalid(_)
+        ));
+        assert!(matches!(
+            classify_revision("fatal: Needed a single revision"),
+            Error::NotFound(_)
+        ));
+        assert!(matches!(failure("fatal: bad object"), Error::Git(_)));
+    }
+
+    #[test]
+    fn plain_message_keeps_the_last_git_line() {
+        assert_eq!(plain_message("warning: hi\nfatal: boom\n"), "fatal: boom");
+    }
+}
