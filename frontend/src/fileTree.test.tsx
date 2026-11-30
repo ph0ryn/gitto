@@ -81,9 +81,9 @@ describe("FileTree file names", () => {
 describe("FileTree refresh", () => {
   it("renders Catppuccin file types and switches the folder artwork when expanded", async () => {
     renderTree(vi.fn().mockResolvedValue([]), 0, [folder, file("app.tsx")]);
-    const fileIcon = screen
-      .getByRole("button", { name: "app.tsx" })
-      .querySelector("svg.entry-icon");
+    const fileButton = screen.getByRole("button", { name: "app.tsx" });
+    await waitFor(() => expect(fileButton.querySelector("svg.entry-icon")).toBeInTheDocument());
+    const fileIcon = fileButton.querySelector("svg.entry-icon");
     expect(fileIcon).toHaveAttribute("aria-hidden", "true");
     expect(fileIcon).toHaveAttribute("viewBox", "0 0 16 16");
     expect(fileIcon?.querySelector("path")).toHaveAttribute(

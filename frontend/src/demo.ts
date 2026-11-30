@@ -3,6 +3,7 @@ import packageJson from "../package.json";
 import type { DiffView } from "./diffViewer";
 import type { TreeEntry } from "./fileTree";
 import type { SearchResult } from "./searchResults";
+import type { Commit, FileView, Repo, Status, StatusEntry } from "./types";
 
 type Snapshot = Record<string, string>;
 const initialId = "a10c001000000000000000000000000000000000";
@@ -55,7 +56,7 @@ const snapshots: Record<string, Snapshot> = {
   [headId]: head,
   [eveningId]: evening,
 };
-const commits = [
+const commits: Commit[] = [
   { id: eveningId, summary: "feat: add an evening greeting", time: 1791882000, parents: [headId] },
   { id: headId, summary: "feat: handle empty names", time: 1791795600, parents: [initialId] },
   { id: initialId, summary: "feat: add greeting app", time: 1791709200, parents: [] },
@@ -127,17 +128,19 @@ const localComparisons: Record<
   untracked: [{}, untracked],
   worktree: [head, worktree],
 };
-const status = {
-  ...Object.fromEntries(
-    (["staged", "unstaged", "untracked"] as const).map((source) => [
-      source,
-      diff(...localComparisons[source]).files.map(({ path, oldPath, status }) => ({
-        path,
-        oldPath,
-        status: source === "untracked" ? "untracked" : status,
-      })),
-    ]),
-  ),
+function localEntries(
+  source: keyof Pick<Status, "staged" | "unstaged" | "untracked">,
+): StatusEntry[] {
+  return diff(...localComparisons[source]).files.map(({ path, oldPath, status }) => ({
+    path,
+    oldPath,
+    status: source === "untracked" ? "untracked" : status,
+  }));
+}
+const status: Status = {
+  staged: localEntries("staged"),
+  unstaged: localEntries("unstaged"),
+  untracked: localEntries("untracked"),
   conflicts: [],
 };
 
@@ -209,7 +212,7 @@ export const demoFetch: typeof fetch = async (input, init) => {
         name: revision.slice("refs/heads/".length),
         revision,
       })),
-    });
+    } satisfies Repo);
   if (url.pathname === "/api/status") return Response.json(status);
   if (
     !["/api/commits", "/api/tree", "/api/file", "/api/search", "/api/diff"].includes(url.pathname)
@@ -251,7 +254,10 @@ export const demoFetch: typeof fetch = async (input, init) => {
   if (url.pathname === "/api/tree") {
     const entries = tree(files, path);
     if (path && entries.length === 0) return error(`Unknown demo directory: ${path}`, 404);
-    return Response.json({ revision: id, entries });
+    return Response.json({ revision: id, entries } satisfies {
+      revision: string;
+      entries: TreeEntry[];
+    });
   }
   if (url.pathname === "/api/diff") {
     const comparison: [Snapshot, Snapshot] | null =
@@ -295,5 +301,5 @@ export const demoFetch: typeof fetch = async (input, init) => {
     kind: "text",
     content,
     size: new TextEncoder().encode(content).length,
-  });
+  } satisfies FileView);
 };

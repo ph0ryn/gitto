@@ -1,4 +1,4 @@
-import { useMemo, type CSSProperties } from "react";
+import { useRef, type CSSProperties } from "react";
 
 import { highlightCode, MAX_HIGHLIGHT_BYTES } from "./codeViewer";
 import { parseDiff, type DiffLine } from "./diffLines";
@@ -100,7 +100,14 @@ function prepareDiff(view: DiffView) {
 }
 
 export default function DiffViewer({ view }: { view: DiffView }) {
-  const { groups, highlighting, linesTruncated } = useMemo(() => prepareDiff(view), [view]);
+  // Polling rebuilds the view object without changing its content; keying the
+  // cache on the inputs of prepareDiff skips re-parsing and re-highlighting.
+  const cache = useRef<{ key: string; prepared: ReturnType<typeof prepareDiff> } | null>(null);
+  const key = `${view.truncated}\u0000${view.files[0]?.path ?? ""}\u0000${view.patch}`;
+  if (!cache.current || cache.current.key !== key) {
+    cache.current = { key, prepared: prepareDiff(view) };
+  }
+  const { groups, highlighting, linesTruncated } = cache.current.prepared;
   const truncated = view.truncated || linesTruncated;
   const specialFiles = view.files.filter(
     (file) =>
