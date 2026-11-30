@@ -3,16 +3,26 @@ use axum::{
     extract::{Path, Request, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     middleware::{self, Next},
-    response::{IntoResponse, Redirect, Response},
+    response::{
+        IntoResponse, Redirect, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
     routing::{get, post},
 };
-use serde::Deserialize;
+use futures_core::Stream;
 use std::{
+    fs,
+    hash::Hasher,
     path::{Path as FsPath, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, sync::Notify};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, broadcast, mpsc},
+};
 use tower::ServiceExt;
 
 use crate::{
@@ -20,8 +30,14 @@ use crate::{
     assets,
     cli::Cli,
     daemon, git,
+    protocol::{self, Register},
     registry::{self, Registration, Registry},
 };
+
+/// How often an open event stream re-stats the repository's Git metadata.
+const CHANGE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How often an open event stream refreshes its session deadline in the registry.
+const SESSION_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 struct Sessions {
     registry: Registry,
@@ -30,28 +46,31 @@ struct Sessions {
 
 #[derive(Clone)]
 struct ServerState {
-    sessions: Arc<Mutex<Sessions>>,
+    // Mutations perform fsync-backed persistence, so they run on blocking threads under
+    // this async-aware lock instead of stalling Tokio workers.
+    sessions: Arc<tokio::sync::Mutex<Sessions>>,
+    /// IDs of repositories removed via the close endpoint, broadcast to open event streams.
+    closed: broadcast::Sender<String>,
     token: Arc<str>,
     changed: Arc<Notify>,
 }
 
 impl ServerState {
     fn new(registry: Registry, token: String) -> Self {
+        let (closed, _) = broadcast::channel(64);
         Self {
-            sessions: Arc::new(Mutex::new(Sessions {
+            sessions: Arc::new(tokio::sync::Mutex::new(Sessions {
                 registry,
                 stopping: false,
             })),
+            closed,
             token: token.into(),
             changed: Arc::new(Notify::new()),
         }
     }
 
-    fn sessions(&self) -> Result<MutexGuard<'_, Sessions>, Failure> {
-        let sessions = self
-            .sessions
-            .lock()
-            .map_err(|_| Failure::internal("Repository registry lock failed"))?;
+    async fn lock(&self) -> Result<tokio::sync::MutexGuard<'_, Sessions>, Failure> {
+        let sessions = self.sessions.lock().await;
         if sessions.stopping {
             return Err(Failure(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -59,6 +78,31 @@ impl ServerState {
             ));
         }
         Ok(sessions)
+    }
+
+    /// Run a state mutation on the blocking thread pool so registry persistence (fsync)
+    /// never stalls a Tokio worker thread. Mutations stay serialized under the lock.
+    async fn mutate<T, F>(&self, operation: F) -> Result<T, Failure>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Sessions) -> Result<T, Failure> + Send + 'static,
+    {
+        let sessions = Arc::clone(&self.sessions);
+        match tokio::task::spawn_blocking(move || {
+            let mut sessions = sessions.blocking_lock();
+            if sessions.stopping {
+                return Err(Failure(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The gitto server is stopping; try again".into(),
+                ));
+            }
+            operation(&mut sessions)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => Err(Failure::internal(format!("Registry task failed: {error}"))),
+        }
     }
 }
 
@@ -155,6 +199,7 @@ fn application(state: ServerState, host: String) -> Router {
     let repository_api = Router::new()
         .route("/heartbeat", post(heartbeat))
         .route("/close", post(close))
+        .route("/events", get(events))
         .fallback(read_repository);
     Router::new()
         .nest("/_gitto", control)
@@ -187,17 +232,18 @@ async fn authorize(State(state): State<ServerState>, request: Request, next: Nex
     next.run(request).await
 }
 
-async fn health(State(state): State<ServerState>) -> Result<Json<serde_json::Value>, Failure> {
-    drop(state.sessions()?);
-    Ok(Json(
-        serde_json::json!({ "protocol": 1, "version": env!("CARGO_PKG_VERSION") }),
-    ))
+async fn health(State(state): State<ServerState>) -> Result<Json<protocol::Health>, Failure> {
+    drop(state.lock().await?);
+    Ok(Json(protocol::Health {
+        protocol: protocol::PROTOCOL,
+        version: env!("CARGO_PKG_VERSION").into(),
+    }))
 }
 
 async fn registrations(
     State(state): State<ServerState>,
 ) -> Result<Json<Vec<Registration>>, Failure> {
-    Ok(Json(state.sessions()?.registry.list(Instant::now())))
+    Ok(Json(state.lock().await?.registry.list(Instant::now())))
 }
 
 /// Commit an explicit stop. The response is sent before the graceful shutdown drains it,
@@ -205,19 +251,9 @@ async fn registrations(
 async fn shutdown_server(
     State(state): State<ServerState>,
 ) -> Result<Json<serde_json::Value>, Failure> {
-    let mut sessions = state
-        .sessions
-        .lock()
-        .map_err(|_| Failure::internal("Repository registry lock failed"))?;
-    sessions.stopping = true;
-    drop(sessions);
+    state.sessions.lock().await.stopping = true;
     state.changed.notify_one();
     Ok(Json(serde_json::json!({})))
-}
-
-#[derive(Deserialize)]
-struct Register {
-    path: PathBuf,
 }
 
 async fn register(
@@ -240,12 +276,14 @@ async fn register(
         Ok(Err(error)) => return error.into_response(),
         Err(error) => return Failure::internal(error.to_string()).into_response(),
     };
-    let result = state.sessions().and_then(|mut sessions| {
-        sessions
-            .registry
-            .register(path, Instant::now())
-            .map_err(Failure::from)
-    });
+    let result = state
+        .mutate(move |sessions| {
+            sessions
+                .registry
+                .register(path, Instant::now())
+                .map_err(Failure::from)
+        })
+        .await;
     match result {
         Ok(registration) => {
             state.changed.notify_one();
@@ -278,7 +316,14 @@ async fn heartbeat(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, Failure> {
     browser_request(&headers)?;
-    state.sessions()?.registry.heartbeat(&id, Instant::now())?;
+    state
+        .mutate(move |sessions| {
+            sessions
+                .registry
+                .heartbeat(&id, Instant::now())
+                .map_err(Failure::from)
+        })
+        .await?;
     state.changed.notify_one();
     Ok(Json(serde_json::json!({})))
 }
@@ -289,9 +334,195 @@ async fn close(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, Failure> {
     browser_request(&headers)?;
-    state.sessions()?.registry.close(&id)?;
+    state
+        .mutate({
+            let id = id.clone();
+            move |sessions| {
+                sessions.registry.close(&id).map_err(Failure::from)?;
+                Ok::<(), Failure>(())
+            }
+        })
+        .await?;
     state.changed.notify_one();
+    // Open event streams for this repository learn about the removal here; the
+    // broadcast also reaches streams subscribed after the event.
+    let _ = state.closed.send(id);
     Ok(Json(serde_json::json!({})))
+}
+
+/// A long-lived stream of repository changes: `event: change` when the repository's
+/// Git metadata changes, and `event: closed` right before the registration is removed.
+async fn events(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+) -> Result<Response, Failure> {
+    // Subscribe before mutating so a concurrent close cannot be missed.
+    let closed = state.closed.subscribe();
+    let path = state
+        .mutate({
+            let id = id.clone();
+            move |sessions| {
+                sessions
+                    .registry
+                    .open_session(&id, Instant::now())
+                    .map_err(Failure::from)?;
+                sessions.registry.repository(&id).map_err(Failure::from)
+            }
+        })
+        .await?;
+    let (sender, receiver) = mpsc::channel(16);
+    tokio::spawn(stream_repository_events(state, id, path, closed, sender));
+    Ok(Sse::new(EventStream(receiver))
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
+struct EventStream(mpsc::Receiver<Result<Event, std::convert::Infallible>>);
+
+impl Stream for EventStream {
+    type Item = Result<Event, std::convert::Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+async fn stream_repository_events(
+    state: ServerState,
+    id: String,
+    path: PathBuf,
+    mut closed: broadcast::Receiver<String>,
+    sender: mpsc::Sender<Result<Event, std::convert::Infallible>>,
+) {
+    let mut fingerprint = repository_fingerprint(&path);
+    let mut changes = tokio::time::interval_at(
+        tokio::time::Instant::now() + CHANGE_POLL_INTERVAL,
+        CHANGE_POLL_INTERVAL,
+    );
+    let mut refresh = tokio::time::interval_at(
+        tokio::time::Instant::now() + SESSION_REFRESH_INTERVAL,
+        SESSION_REFRESH_INTERVAL,
+    );
+    loop {
+        tokio::select! {
+            // The stream body was dropped (client disconnected); release its slot.
+            _ = sender.closed() => break,
+            _ = changes.tick() => {
+                let current = repository_fingerprint(&path);
+                if current != fingerprint {
+                    fingerprint = current;
+                    let version = fingerprint.as_deref().unwrap_or("unknown");
+                    let event = Event::default()
+                        .event(protocol::event_stream::CHANGE)
+                        .data(serde_json::json!({ "version": version }).to_string());
+                    if sender.send(Ok(event)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            _ = refresh.tick() => {
+                // The open stream keeps the session alive; once it ends, the ordinary
+                // heartbeat timeout starts from this refreshed deadline.
+                let _ = state
+                    .mutate({
+                        let id = id.clone();
+                        move |sessions| {
+                            let _ = sessions.registry.heartbeat(&id, Instant::now());
+                            Ok::<(), Failure>(())
+                        }
+                    })
+                    .await;
+            }
+            removal = closed.recv() => match removal {
+                Ok(removed) if removed == id => {
+                    let event = Event::default()
+                        .event(protocol::event_stream::CLOSED)
+                        .data("{}");
+                    let _ = sender.send(Ok(event)).await;
+                    break;
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(missed)) => {
+                    // Missed events may hide this repository's removal; re-check.
+                    let alive = state
+                        .lock()
+                        .await
+                        .map(|sessions| sessions.registry.repository(&id).is_ok())
+                        .unwrap_or(false);
+                    if !alive {
+                        let event = Event::default()
+                            .event(protocol::event_stream::CLOSED)
+                            .data("{}");
+                        let _ = sender.send(Ok(event)).await;
+                        break;
+                    }
+                    eprintln!("gitto: the event stream missed {missed} notifications");
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+        }
+    }
+    // Paired with open_session; the stream ends when the client disconnects.
+    let _ = state
+        .mutate(move |sessions| {
+            sessions.registry.close_session(&id);
+            Ok::<(), Failure>(())
+        })
+        .await;
+}
+
+/// A cheap identity of the repository's on-disk Git metadata, recomputed without any
+/// Git object walks: modification times and sizes of the HEAD, index, reflog, and the
+/// full ref tree (a handful of tiny files) plus the worktree root directory.
+fn repository_fingerprint(path: &FsPath) -> Option<String> {
+    let git_directory = match fs::symlink_metadata(path.join(".git")) {
+        Ok(metadata) if metadata.is_dir() => path.join(".git"),
+        _ => path.to_path_buf(),
+    };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    fn stat_file(path: &FsPath, hasher: &mut impl Hasher) {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                hasher.write_u8(1);
+                hasher.write_u64(metadata.len());
+                match metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                {
+                    Some(time) => hasher.write_u128(time.as_nanos()),
+                    None => hasher.write_u8(0),
+                }
+            }
+            Err(_) => hasher.write_u8(0),
+        }
+    }
+    fn stat_tree(directory: &FsPath, hasher: &mut impl Hasher) {
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(_) => return hasher.write_u8(0),
+        };
+        let mut names: Vec<_> = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name())
+            .collect();
+        names.sort();
+        for name in names {
+            hasher.write(name.as_encoded_bytes());
+            let child = directory.join(&name);
+            match fs::symlink_metadata(&child) {
+                Ok(metadata) if metadata.is_dir() => stat_tree(&child, hasher),
+                Ok(_) => stat_file(&child, hasher),
+                Err(_) => hasher.write_u8(0),
+            }
+        }
+    }
+    for relative in ["HEAD", "index", "packed-refs", "logs/HEAD"] {
+        stat_file(&git_directory.join(relative), &mut hasher);
+    }
+    stat_tree(&git_directory.join("refs"), &mut hasher);
+    stat_file(path, &mut hasher);
+    Some(format!("{:016x}", hasher.finish()))
 }
 
 async fn read_repository(
@@ -299,11 +530,11 @@ async fn read_repository(
     Path(id): Path<String>,
     request: Request,
 ) -> Response {
-    let path = match state
-        .sessions()
-        .and_then(|sessions| sessions.registry.repository(&id).map_err(Failure::from))
-    {
-        Ok(path) => path,
+    let path = match state.lock().await {
+        Ok(sessions) => match sessions.registry.repository(&id) {
+            Ok(path) => path,
+            Err(error) => return Failure::from(error).into_response(),
+        },
         Err(error) => return error.into_response(),
     };
     // Nesting strips /r/<id>/api; each request receives its own immutable repository state.
@@ -320,7 +551,7 @@ async fn repository_page(
     State(state): State<ServerState>,
     Path(id): Path<String>,
 ) -> Result<Response, Failure> {
-    state.sessions()?.registry.repository(&id)?;
+    state.lock().await?.registry.repository(&id)?;
     Ok(assets::serve(Uri::from_static("/")).await)
 }
 
@@ -329,7 +560,7 @@ async fn repository_redirect(
     Path(id): Path<String>,
     uri: Uri,
 ) -> Result<Redirect, Failure> {
-    state.sessions()?.registry.repository(&id)?;
+    state.lock().await?.registry.repository(&id)?;
     let query = uri
         .query()
         .map(|query| format!("?{query}"))
@@ -340,19 +571,37 @@ async fn repository_redirect(
 async fn shutdown(state: ServerState, files: daemon::ServerFiles, port: u16) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let interrupt = tokio::signal::ctrl_c();
-    let mut metadata_error: Option<String> = None;
     tokio::pin!(interrupt);
+    // SIGINT (Ctrl+C) and SIGTERM (--kill's PID fallback, service managers) both mean stop.
+    let stop_signal = async {
+        #[cfg(unix)]
+        {
+            let terminate =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("SIGTERM handler registration");
+            tokio::pin!(terminate);
+            tokio::select! {
+                result = interrupt.as_mut() => {
+                    if let Err(error) = result {
+                        eprintln!("gitto: could not receive Ctrl+C: {error}");
+                    }
+                }
+                _ = terminate.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        if let Err(error) = interrupt.await {
+            eprintln!("gitto: could not receive Ctrl+C: {error}");
+        }
+    };
+    tokio::pin!(stop_signal);
+    let mut metadata_error: Option<String> = None;
     loop {
         tokio::select! {
             _ = tick.tick() => {},
             _ = state.changed.notified() => {},
-            result = &mut interrupt => {
-                if let Err(error) = result {
-                    eprintln!("gitto: could not receive Ctrl+C: {error}");
-                }
-                if let Ok(mut sessions) = state.sessions.lock() {
-                    sessions.stopping = true;
-                }
+            _ = &mut stop_signal => {
+                state.sessions.lock().await.stopping = true;
                 return;
             }
         }
@@ -369,13 +618,7 @@ async fn shutdown(state: ServerState, files: daemon::ServerFiles, port: u16) {
             }
         }
         // Commit shutdown under the same lock used by registrations and heartbeats.
-        let mut sessions = match state.sessions.lock() {
-            Ok(sessions) => sessions,
-            Err(error) => {
-                eprintln!("gitto: repository registry lock failed: {error}");
-                return;
-            }
-        };
+        let mut sessions = state.sessions.lock().await;
         if sessions.stopping || sessions.registry.should_shutdown(Instant::now()) {
             sessions.stopping = true;
             return;
@@ -392,6 +635,7 @@ fn valid_host(headers: &HeaderMap, expected: &str) -> bool {
 
 async fn protect(State(host): State<String>, request: Request, next: Next) -> Response {
     // Reject DNS rebinding: only the loopback URL we printed may access this server.
+    let asset = request.uri().path().starts_with("/assets/");
     let mut response = if !valid_host(request.headers(), &host) {
         Failure(StatusCode::FORBIDDEN, "Invalid Host".into()).into_response()
     } else if request
@@ -403,8 +647,19 @@ async fn protect(State(host): State<String>, request: Request, next: Next) -> Re
     } else {
         next.run(request).await
     };
+    // Vite emits content-hashed filenames under /assets/, so a successful response is
+    // cacheable forever. Everything else (HTML, API, SSE) reflects mutable repository
+    // state and may never be reused from a cache.
+    let cache_control = if asset && response.status() == StatusCode::OK {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-store"
+    };
     let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control),
+    );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -420,6 +675,7 @@ async fn protect(State(host): State<String>, request: Request, next: Next) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::RegistrationStatus;
     use axum::{body::Body, routing::get};
     use tower::ServiceExt;
 
@@ -611,7 +867,7 @@ mod tests {
                 .await;
             assert_eq!(response.status(), StatusCode::OK);
         }
-        assert!(fixture.state.sessions.lock().unwrap().stopping);
+        assert!(fixture.state.sessions.lock().await.stopping);
         assert_eq!(
             fixture
                 .request(
@@ -778,7 +1034,8 @@ mod tests {
         assert_eq!(
             fixture
                 .state
-                .sessions()
+                .lock()
+                .await
                 .unwrap()
                 .registry
                 .list(Instant::now())
@@ -788,7 +1045,8 @@ mod tests {
         assert!(
             !fixture
                 .state
-                .sessions()
+                .lock()
+                .await
                 .unwrap()
                 .registry
                 .should_shutdown(Instant::now())
@@ -808,7 +1066,8 @@ mod tests {
         assert!(
             fixture
                 .state
-                .sessions()
+                .lock()
+                .await
                 .unwrap()
                 .registry
                 .should_shutdown(Instant::now())
@@ -838,7 +1097,7 @@ mod tests {
     #[tokio::test]
     async fn requests_cannot_resurrect_a_server_after_shutdown_is_committed() {
         let fixture = TestApp::new();
-        fixture.state.sessions.lock().unwrap().stopping = true;
+        fixture.state.sessions.lock().await.stopping = true;
         for uri in ["/_gitto/health", "/_gitto/repos"] {
             assert_eq!(
                 fixture
@@ -928,5 +1187,167 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Read one body frame into `text`; returns false when the stream ended.
+    async fn next_chunk(body: &mut Body, text: &mut String) -> bool {
+        use http_body_util::BodyExt;
+        match body.frame().await {
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    text.push_str(&String::from_utf8_lossy(&data));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    async fn data_line(text: &str) -> serde_json::Value {
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("data: "))
+            .expect("a data line");
+        serde_json::from_str(line.trim_start_matches("data: ")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn event_streams_mark_the_session_active_and_report_real_changes() {
+        let fixture = TestApp::new();
+        let id = &fixture.ids[0];
+        assert_eq!(
+            fixture
+                .request("GET", "/r/unknown/api/events", &[], "")
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        // Give the fingerprint something repository-shaped to observe.
+        let repository = fixture.directory.join("one").join(".git");
+        fs::create_dir_all(&repository).unwrap();
+        fs::write(repository.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        tokio::time::pause();
+        let response = fixture
+            .request("GET", &format!("/r/{id}/api/events"), &[], "")
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        {
+            let sessions = fixture.state.lock().await.unwrap();
+            assert_eq!(
+                sessions.registry.list(Instant::now())[0].status,
+                RegistrationStatus::Active
+            );
+            assert!(!sessions.registry.should_shutdown(Instant::now()));
+        }
+        let mut body = response.into_body();
+        let mut text = String::new();
+        tokio::time::advance(CHANGE_POLL_INTERVAL * 3).await;
+        assert!(
+            text.is_empty(),
+            "an unchanged repository must not push change events"
+        );
+        fs::write(repository.join("HEAD"), b"ref: refs/heads/topic\n").unwrap();
+        tokio::time::advance(CHANGE_POLL_INTERVAL * 3).await;
+        while !text.contains("event: change") {
+            assert!(
+                next_chunk(&mut body, &mut text).await,
+                "missing change event"
+            );
+        }
+        let payload = data_line(&text).await;
+        let version = payload["version"].as_str().expect("a version fingerprint");
+        assert_eq!(version.len(), 16);
+        assert!(version.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        // The legacy heartbeat endpoint keeps working alongside the stream.
+        assert_eq!(
+            fixture
+                .request(
+                    "POST",
+                    &format!("/r/{id}/api/heartbeat"),
+                    &[("X-Gitto-Request", "1")],
+                    ""
+                )
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_a_repository_ends_open_event_streams_with_a_closed_event() {
+        let fixture = TestApp::new();
+        let id = &fixture.ids[0];
+        tokio::time::pause();
+        let response = fixture
+            .request("GET", &format!("/r/{id}/api/events"), &[], "")
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        assert_eq!(
+            fixture
+                .request(
+                    "POST",
+                    &format!("/r/{id}/api/close"),
+                    &[("X-Gitto-Request", "1")],
+                    ""
+                )
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let mut text = String::new();
+        while !text.contains("event: closed") {
+            assert!(
+                next_chunk(&mut body, &mut text).await,
+                "missing closed event"
+            );
+        }
+        assert!(data_line(&text).await.is_object());
+        // The stream ends right after the closed event.
+        assert!(!next_chunk(&mut body, &mut text).await);
+        // The registration is gone for every route and every tab.
+        assert_eq!(
+            fixture
+                .request("GET", &format!("/r/{id}/api/repo"), &[], "")
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        // The other registration survives the close.
+        let reloaded =
+            Registry::load(fixture.directory.join("registry.json"), Instant::now()).unwrap();
+        assert_eq!(reloaded.list(Instant::now())[0].id, fixture.ids[1]);
+    }
+
+    #[tokio::test]
+    async fn a_disconnected_event_stream_releases_its_connection_slot() {
+        let fixture = TestApp::new();
+        let id = &fixture.ids[0];
+        tokio::time::pause();
+        let response = fixture
+            .request("GET", &format!("/r/{id}/api/events"), &[], "")
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(response.into_body());
+        // Dropping the stream body ends the producer, which releases its connection slot.
+        for _ in 0..50 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            let released = {
+                let sessions = fixture.state.lock().await.unwrap();
+                // With no open connections, only the ordinary idle grace keeps the
+                // server running.
+                sessions.registry.should_shutdown(
+                    Instant::now() + registry::HEARTBEAT_TIMEOUT + registry::IDLE_GRACE,
+                )
+            };
+            if released {
+                return;
+            }
+        }
+        panic!("dropping the stream body must release the connection slot");
     }
 }

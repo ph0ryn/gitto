@@ -346,6 +346,7 @@ version = "0.2.1"
 dependencies = [
  "axum",
  "clap",
+ "futures-core",
  "getrandom",
  "git2",
  "http-body-util",
