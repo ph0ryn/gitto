@@ -1,6 +1,7 @@
 import { useRef, useState, type CSSProperties } from "react";
 
 import { parseDiff, type DiffLine } from "./diffLines";
+import { formatBytes, MAX_PREVIEW_BYTES } from "./formatters";
 import { highlightCode, MAX_HIGHLIGHT_BYTES } from "./syntaxHighlight";
 
 import type { DiffView } from "./types";
@@ -144,7 +145,7 @@ export default function DiffViewer({ view }: { view: DiffView }) {
                 {file.status.includes("submodule")
                   ? "Submodule conflict"
                   : file.tooLarge
-                    ? "Diff exceeds the 2 MiB preview limit"
+                    ? `Diff exceeds the ${formatBytes(MAX_PREVIEW_BYTES)} preview limit`
                     : file.status.includes("conflicted")
                       ? "Conflict (ours → working tree)"
                       : "Binary diff"}

@@ -70,12 +70,20 @@ function highlightMatches(html: string, content: string, query: string, enabled:
   const nodes: Text[] = [];
   while (walker.nextNode()) nodes.push(walker.currentNode as Text);
   let offset = 0;
+  let nextRange = 0;
   for (const node of nodes) {
     const text = node.data;
     const fragment = document.createDocumentFragment();
     let cursor = 0;
-    for (const [start, end] of ranges) {
-      if (start >= offset + text.length || end <= offset) continue;
+    // Ranges are ascending, and so are node offsets, so both the ranges behind
+    // this node and the ones after its end can be skipped without scanning them.
+    while (nextRange < ranges.length && ranges[nextRange][1] <= offset) nextRange++;
+    for (let index = nextRange; index < ranges.length; index++) {
+      const [start, end] = ranges[index];
+      if (start >= offset + text.length) {
+        nextRange = index;
+        break;
+      }
       const from = Math.max(0, start - offset);
       const to = Math.min(text.length, end - offset);
       fragment.append(text.slice(cursor, from));

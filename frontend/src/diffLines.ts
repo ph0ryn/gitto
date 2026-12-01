@@ -13,6 +13,52 @@ export type LineChange = {
   boundary?: boolean;
 };
 
+// Git writes a header path raw unless it contains a quote, a backslash, a
+// control character, or a non-ASCII byte; such a path is C-quoted with octal
+// escapes for bytes outside the printable ASCII range.
+const C_ESCAPES: Record<string, number> = {
+  a: 0x07,
+  b: 0x08,
+  f: 0x0c,
+  n: 0x0a,
+  r: 0x0d,
+  t: 0x09,
+  v: 0x0b,
+  '"': 0x22,
+  "\\": 0x5c,
+};
+
+/** Returns the path as written when it is not a well-formed C-quoted string. */
+function unquotePath(value: string) {
+  if (!value.startsWith('"')) return value;
+  const bytes: number[] = [];
+  for (let index = 1; index < value.length; index++) {
+    const char = value[index];
+    if (char === '"') return new TextDecoder().decode(new Uint8Array(bytes));
+    if (char !== "\\") {
+      bytes.push(...new TextEncoder().encode(char));
+      continue;
+    }
+    const octal = /^[0-7]{1,3}/.exec(value.slice(index + 1));
+    const escape = C_ESCAPES[value[index + 1]];
+    if (octal) {
+      bytes.push(Number.parseInt(octal[0], 8));
+      index += octal[0].length;
+    } else if (escape !== undefined) {
+      bytes.push(escape);
+      index += 1;
+    } else return value;
+  }
+  return value;
+}
+
+/** `---`/`+++` paths drop the `a/` or `b/` prefix and keep `/dev/null`. */
+function headerPath(text: string, prefix: string) {
+  const path = unquotePath(text.slice(4).replace(/\r$/, ""));
+  if (path === "/dev/null" || !path.startsWith(prefix)) return path;
+  return path.slice(prefix.length);
+}
+
 export function parseDiff(content: string): DiffLine[] {
   const lines = content.split("\n");
   if (lines.at(-1) === "") lines.pop();
@@ -29,12 +75,12 @@ export function parseDiff(content: string): DiffLine[] {
     if (oldLine === null && newLine === null) {
       if (text.startsWith("index ")) return [];
       if (text.startsWith("--- ")) {
-        oldPath = text.slice(4).replace(/^a\//, "").replace(/\r$/, "");
+        oldPath = headerPath(text, "a/");
         return [];
       }
       if (text.startsWith("+++ ")) {
-        const path = text.slice(4).replace(/\r$/, "");
-        row.text = path === "/dev/null" ? oldPath : path.replace(/^b\//, "");
+        const path = headerPath(text, "b/");
+        row.text = path === "/dev/null" ? oldPath : path;
         row.file = true;
         return [row];
       }

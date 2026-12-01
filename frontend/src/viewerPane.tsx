@@ -2,7 +2,7 @@ import CodeViewer from "./codeViewer";
 import DiffViewer from "./diffViewer";
 import { EmptyState } from "./emptyState";
 import EntryIcon from "./entryIcon";
-import { formatBytes } from "./formatters";
+import { formatBytes, MAX_PREVIEW_BYTES } from "./formatters";
 import SearchResults from "./searchResults";
 import { MAX_HIGHLIGHT_BYTES } from "./syntaxHighlight";
 
@@ -154,7 +154,7 @@ export default function ViewerPane({ workspace }: { workspace: Workspace }) {
   );
 }
 
-function FileViewer({ file, focusLine }: { file: FileView; focusLine?: number }) {
+export function FileViewer({ file, focusLine }: { file: FileView; focusLine?: number }) {
   if (file.kind === "binary")
     return (
       <EmptyState
@@ -166,14 +166,20 @@ function FileViewer({ file, focusLine }: { file: FileView; focusLine?: number })
     return (
       <EmptyState
         title="File is too large"
-        detail={`The file (${formatBytes(file.size)}) exceeds the 2 MiB preview limit.`}
+        detail={`The file (${formatBytes(file.size)}) exceeds the ${formatBytes(MAX_PREVIEW_BYTES)} preview limit.`}
       />
     );
   if (file.kind === "submodule")
     return (
       <EmptyState title="Submodule" detail="Submodule contents belong to a separate repository." />
     );
-  if (file.content === null) throw new Error("Text content is missing.");
+  if (file.content === null)
+    return (
+      <EmptyState
+        title="No preview"
+        detail={`The text of this ${formatBytes(file.size)} file is unavailable.`}
+      />
+    );
   return (
     <>
       {(file.removed || file.changesTruncated || file.size > MAX_HIGHLIGHT_BYTES) && (

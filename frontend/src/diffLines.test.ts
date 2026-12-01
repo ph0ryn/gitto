@@ -1,6 +1,85 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { lineChanges } from "./diffLines";
+import { lineChanges, parseDiff } from "./diffLines";
+
+describe("parseDiff", () => {
+  it("labels the file section with the raw header path, spaces included", () => {
+    const rows = parseDiff(
+      [
+        "diff --git a/src/we ird.txt b/src/we ird.txt",
+        "index 1111111..2222222 100644",
+        "--- a/src/we ird.txt",
+        "+++ b/src/we ird.txt",
+        "@@ -1 +1 @@",
+        "-old",
+        "+new",
+      ].join("\n"),
+    );
+    expect(rows.filter((row) => row.file)).toEqual([
+      { text: "src/we ird.txt", oldLine: null, newLine: null, anchor: 0, file: true },
+    ]);
+    expect(rows.at(-2)).toMatchObject({ text: "-old", oldLine: 1, newLine: null });
+    expect(rows.at(-1)).toMatchObject({ text: "+new", oldLine: null, newLine: 1 });
+  });
+
+  it("unquotes C-quoted header paths, including escapes and UTF-8 octal bytes", () => {
+    const rows = parseDiff(
+      [
+        'diff --git "a/we\\"ird\\t.txt" "b/we\\"ird\\t.txt"',
+        '--- "a/we\\"ird\\t.txt"',
+        '+++ "b/we\\"ird\\t.txt"',
+        "@@ -1 +1 @@",
+        "-old",
+        "+new",
+      ].join("\n"),
+    );
+    expect(rows[0]).toEqual({
+      text: 'we"ird\t.txt',
+      oldLine: null,
+      newLine: null,
+      anchor: 0,
+      file: true,
+    });
+
+    expect(
+      parseDiff(
+        [
+          "diff --git a/x.ts b/x.ts",
+          "--- a/x.ts",
+          '+++ "b/\\346\\227\\245\\346\\234\\254\\350\\252\\236.txt"',
+        ].join("\n"),
+      )[0].text,
+    ).toBe("日本語.txt");
+  });
+
+  it("keeps a path with no special bytes as written, quoted-looking or not", () => {
+    const quoted = parseDiff(
+      ["diff --git a/plain.txt b/plain.txt", "--- a/plain.txt", '+++ "b/plain.txt"'].join("\n"),
+    );
+    expect(quoted).toEqual([
+      { text: "plain.txt", oldLine: null, newLine: null, anchor: 0, file: true },
+    ]);
+
+    const rawQuote = parseDiff(
+      ["diff --git a/x.txt b/x.txt", "--- a/x.txt", '+++ b/not"quoted.txt'].join("\n"),
+    );
+    expect(rawQuote[0].text).toBe('not"quoted.txt');
+
+    const unterminated = parseDiff(
+      ["diff --git a/x.txt b/x.txt", "--- a/x.txt", '+++ "b/unterminated.txt'].join("\n"),
+    );
+    expect(unterminated[0].text).toBe('"b/unterminated.txt');
+  });
+
+  it("falls back to the old path when the new side is /dev/null", () => {
+    const rows = parseDiff(
+      ["diff --git a/gone.ts b/gone.ts", "--- a/gone.ts", "+++ /dev/null"].join("\n"),
+    );
+    expect(rows).toEqual([
+      { text: "gone.ts", oldLine: null, newLine: null, anchor: 0, file: true },
+    ]);
+  });
+});
 
 describe("lineChanges", () => {
   it("marks replacements, extra additions, and deletions at their surviving boundary", () => {

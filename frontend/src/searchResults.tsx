@@ -1,3 +1,5 @@
+import { useMemo } from "react";
+
 import CodeViewer from "./codeViewer";
 import EntryIcon from "./entryIcon";
 import { MAX_HIGHLIGHT_BYTES, MAX_SEARCH_HIGHLIGHTS } from "./syntaxHighlight";
@@ -69,29 +71,54 @@ export default function SearchResults({
             </button>
           </summary>
           {file.snippets.map((snippet) => (
-            <div className="search-snippet" key={snippet.startLine}>
-              {new TextEncoder().encode(snippet.content).length > MAX_HIGHLIGHT_BYTES ? (
-                <p className="search-summary">
-                  Highlighting disabled above {MAX_HIGHLIGHT_BYTES / 1024} KiB.
-                </p>
-              ) : snippet.content.split(query, MAX_SEARCH_HIGHLIGHTS + 2).length >
-                MAX_SEARCH_HIGHLIGHTS + 1 ? (
-                <p className="search-summary">
-                  Search highlighting limited to 1,000 occurrences in this snippet.
-                </p>
-              ) : null}
-              <CodeViewer
-                content={snippet.content}
-                path={file.path}
-                startLine={snippet.startLine}
-                searchQuery={query}
-                disabled={disabled}
-                onLineSelect={(line) => onOpen(file.path, line)}
-              />
-            </div>
+            <SearchSnippet
+              key={snippet.startLine}
+              snippet={snippet}
+              path={file.path}
+              query={query}
+              disabled={disabled}
+              onOpen={onOpen}
+            />
           ))}
         </details>
       ))}
+    </div>
+  );
+}
+
+// Byte counting and match counting are pure but proportional to the snippet
+// size, so a re-render reuses the previous verdict for the same snippet/query.
+function SearchSnippet({
+  snippet,
+  path,
+  query,
+  disabled,
+  onOpen,
+}: {
+  snippet: { startLine: number; content: string };
+  path: string;
+  query: string;
+  disabled: boolean;
+  onOpen: (path: string, line: number) => void;
+}) {
+  const notice = useMemo(() => {
+    if (new TextEncoder().encode(snippet.content).length > MAX_HIGHLIGHT_BYTES)
+      return `Highlighting disabled above ${MAX_HIGHLIGHT_BYTES / 1024} KiB.`;
+    if (snippet.content.split(query, MAX_SEARCH_HIGHLIGHTS + 2).length > MAX_SEARCH_HIGHLIGHTS + 1)
+      return "Search highlighting limited to 1,000 occurrences in this snippet.";
+    return null;
+  }, [query, snippet.content]);
+  return (
+    <div className="search-snippet">
+      {notice !== null && <p className="search-summary">{notice}</p>}
+      <CodeViewer
+        content={snippet.content}
+        path={path}
+        startLine={snippet.startLine}
+        searchQuery={query}
+        disabled={disabled}
+        onLineSelect={(line) => onOpen(path, line)}
+      />
     </div>
   );
 }

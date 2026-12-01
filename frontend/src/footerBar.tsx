@@ -36,7 +36,7 @@ export default function FooterBar({ workspace }: { workspace: Workspace }) {
           <strong>Gitto</strong>
         </a>
         <span>A read-only local Git browser</span>
-        <span>v{repo?.appVersion}</span>
+        {repo && <span>v{repo.appVersion}</span>}
       </span>
     </footer>
   );

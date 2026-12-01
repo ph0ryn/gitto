@@ -26,10 +26,10 @@ export function escapePlaintext(content: string) {
 export function highlightCode(content: string, path: string, enabled = true) {
   const name = path.slice(path.lastIndexOf("/") + 1).toLowerCase();
   const extension = name.slice(name.lastIndexOf(".") + 1);
+  // Check the language first so an unknown one never encodes the content.
+  const known = enabled && hljs.getLanguage(extension) !== undefined;
   const language =
-    enabled &&
-    new TextEncoder().encode(content).length <= MAX_HIGHLIGHT_BYTES &&
-    hljs.getLanguage(extension)
+    known && new TextEncoder().encode(content).length <= MAX_HIGHLIGHT_BYTES
       ? extension
       : "plaintext";
   const result = hljs.highlight(content, { language });
