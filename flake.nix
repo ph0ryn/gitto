@@ -13,7 +13,7 @@
         pkgs = nixpkgs.legacyPackages.${system};
       in {
         default = pkgs.mkShell {
-          packages = with pkgs; [ git go nodejs ];
+          packages = with pkgs; [ git go nodejs pnpm ];
         };
       });
   };
