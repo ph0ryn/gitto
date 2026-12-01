@@ -631,16 +631,35 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
               |
             </span>
             <span className="repo-revision">{revisionText(committed.revision, snapshot.view)}</span>
+            {viewer.kind === "file" && (
+              <>
+                <span className="footer-separator" aria-hidden="true">
+                  |
+                </span>
+                <span className="repo-size">{formatBytes(viewer.content.size)}</span>
+              </>
+            )}
           </div>
           <span className="footer-brand">
             <img src="/favicon.ico" alt="" aria-hidden="true" width={16} height={16} />
             <strong>Gitto</strong>
+            <span>A read-only local Git browser</span>
             <span>v{packageJson.version}</span>
           </span>
         </footer>
       </main>
     </div>
   );
+}
+
+function formatBytes(size: number): string {
+  let value = size;
+  const units = ["B", "KiB", "MiB", "GiB"];
+  for (const unit of units.slice(0, -1)) {
+    if (Number(value.toFixed(1)) < 1024) return `${Number(value.toFixed(1))} ${unit}`;
+    value /= 1024;
+  }
+  return `${Number(value.toFixed(1))} GiB`;
 }
 
 type Loaded = {

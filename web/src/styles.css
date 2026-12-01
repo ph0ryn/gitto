@@ -499,6 +499,7 @@ summary.tree-row::-webkit-details-marker {
   white-space: nowrap;
 }
 .repo-revision,
+.repo-size,
 .footer-separator {
   flex-shrink: 0;
 }
