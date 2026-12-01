@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -87,6 +88,15 @@ func TestBrowserViewTreeAndStaleGeneration(t *testing.T) {
 	}
 	if len(matches.Files) != 1 || matches.Files[0].Path != "working.txt" {
 		t.Fatalf("unexpected search result: %s", search.Body.String())
+	}
+	body := get(base+"/file?path=working.txt&compare=untracked&working=true&generation="+data.Generation, http.StatusOK)
+	var file struct{ Text string }
+	if err := json.Unmarshal(body.Body.Bytes(), &file); err != nil || file.Text != "untracked\n" {
+		t.Fatalf("unexpected file result: %s (%v)", body.Body.String(), err)
+	}
+	diff := get(base+"/diff?path=working.txt&compare=untracked&working=true&generation="+data.Generation, http.StatusOK)
+	if !strings.Contains(diff.Body.String(), `"kind":"added"`) {
+		t.Fatalf("unexpected diff result: %s", diff.Body.String())
 	}
 	get("/api/w/unknown/view", http.StatusNotFound)
 	page := get("/w/"+entry.ID, http.StatusOK)

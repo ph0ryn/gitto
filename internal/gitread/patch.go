@@ -15,6 +15,8 @@ const (
 	// Staged compares HEAD with the index. An unborn HEAD is the empty tree,
 	// so the staged content of a new repository is still readable.
 	Staged Comparison = "staged"
+	// Worktree compares the selected HEAD with files on disk.
+	Worktree Comparison = "worktree"
 	// Unstaged compares the index with the worktree.
 	Unstaged Comparison = "unstaged"
 	// Untracked has no Git patch because the file is not in the index; the
@@ -42,6 +44,7 @@ var patchOptions = []string{
 	"--dst-prefix=b/",
 	"--unified=3",
 	"--inter-hunk-context=0",
+	"--submodule=short",
 }
 
 // Patch returns the diff for one comparison side as Git prints it.
@@ -70,6 +73,11 @@ func (repo Repository) Patch(ctx context.Context, compare Comparison, oid string
 	switch compare {
 	case Staged:
 		return repo.patchDiff(ctx, "diff", []string{"--cached"}, paths)
+	case Worktree:
+		if !fullOID(oid) {
+			return nil, fmt.Errorf("gitread: patch: %q is not a full object ID", oid)
+		}
+		return repo.patchDiff(ctx, "diff", []string{oid}, paths)
 	case Unstaged:
 		return repo.patchDiff(ctx, "diff", nil, paths)
 	case Committed:
@@ -106,7 +114,7 @@ func (repo Repository) commitPatch(ctx context.Context, oid string, paths []stri
 		return nil, fmt.Errorf("gitread: patch: %q is not a full object ID", oid)
 	}
 
-	parent, err := repo.firstParent(ctx, oid)
+	parent, err := repo.FirstParent(ctx, oid)
 	if err != nil {
 		return nil, err
 	}
@@ -116,10 +124,13 @@ func (repo Repository) commitPatch(ctx context.Context, oid string, paths []stri
 	return repo.patchDiff(ctx, "diff-tree", []string{"--no-commit-id", parent, oid}, paths)
 }
 
-// firstParent returns the first parent of oid, or the empty string when oid is
+// FirstParent returns the first parent of oid, or the empty string when oid is
 // a root commit. The parents come from rev-list because diff-tree given a
 // single merge commit prints no diff at all.
-func (repo Repository) firstParent(ctx context.Context, oid string) (string, error) {
+func (repo Repository) FirstParent(ctx context.Context, oid string) (string, error) {
+	if !fullOID(oid) {
+		return "", fmt.Errorf("gitread: %q is not a full object ID", oid)
+	}
 	out, err := repo.Run(ctx, "rev-list", "--parents", "-n", "1", oid)
 	if err != nil {
 		return "", fmt.Errorf("gitread: patch: parents of %s: %w", oid, err)

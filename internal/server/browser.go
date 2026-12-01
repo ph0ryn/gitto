@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,10 +28,12 @@ type browser struct {
 }
 
 type viewRepository struct {
-	repo  gitread.Repository
-	watch workspace.WatchTarget
-	mu    sync.Mutex
-	live  *overview
+	repo      gitread.Repository
+	watch     workspace.WatchTarget
+	mu        sync.Mutex
+	live      *overview
+	fixedOID  string
+	fixedDiff browse.DiffResult
 }
 
 type overview struct {
@@ -53,6 +56,8 @@ func NewBrowser(host string, registry *workspace.Registry, monitor *workspace.Mo
 	mux.HandleFunc("GET /api/w/{id}/tree", b.request(b.tree))
 	mux.HandleFunc("GET /api/w/{id}/history", b.request(b.history))
 	mux.HandleFunc("GET /api/w/{id}/search", b.request(b.search))
+	mux.HandleFunc("GET /api/w/{id}/file", b.request(b.file))
+	mux.HandleFunc("GET /api/w/{id}/diff", b.request(b.diff))
 	mux.HandleFunc("GET /api/w/{id}/events", b.request(b.events))
 	mux.HandleFunc("/api/", http.NotFound)
 	if assets != nil {
@@ -159,6 +164,13 @@ func (b *browser) view(w http.ResponseWriter, r *http.Request, state *viewReposi
 			b.readError(w, err)
 			return
 		}
+	} else {
+		diff, err := state.committedDiff(ctx, target)
+		if err != nil {
+			b.readError(w, err)
+			return
+		}
+		changes = committedChanges(diff)
 	}
 	if generation != b.generation(state) {
 		b.stale(w)
@@ -207,6 +219,14 @@ func (b *browser) tree(w http.ResponseWriter, r *http.Request, state *viewReposi
 	if dir != "" && (!fs.ValidPath(dir) || dir == ".") {
 		http.Error(w, "invalid directory", http.StatusBadRequest)
 		return
+	}
+	if !target.Working {
+		diff, err := state.committedDiff(r.Context(), target)
+		if err != nil {
+			b.readError(w, err)
+			return
+		}
+		changes = committedChanges(diff)
 	}
 	nodes, err := browse.ListTree(r.Context(), state.repo, target, dir, changes)
 	if err != nil {
@@ -269,6 +289,111 @@ func (b *browser) search(w http.ResponseWriter, r *http.Request, state *viewRepo
 		return
 	}
 	writeJSON(w, result)
+}
+
+func (b *browser) file(w http.ResponseWriter, r *http.Request, state *viewRepository) {
+	target, changes, ok := b.readTarget(w, r, state)
+	if !ok {
+		return
+	}
+	req := fileRequest(r)
+	if !b.allowFile(w, r, state, target, changes, req.Path) {
+		return
+	}
+	result, err := browse.ReadFile(r.Context(), state.repo, target, req)
+	if err != nil {
+		b.readError(w, err)
+		return
+	}
+	if b.isStale(r, state, target) {
+		b.stale(w)
+		return
+	}
+	writeJSON(w, result)
+}
+
+func (b *browser) diff(w http.ResponseWriter, r *http.Request, state *viewRepository) {
+	target, changes, ok := b.readTarget(w, r, state)
+	if !ok {
+		return
+	}
+	req := fileRequest(r)
+	if !b.allowFile(w, r, state, target, changes, req.Path) {
+		return
+	}
+	var result browse.DiffResult
+	var err error
+	if !target.Working && req.Path == "" && (req.Compare == "" || req.Compare == gitread.Committed) {
+		result, err = state.committedDiff(r.Context(), target)
+	} else {
+		result, err = browse.ReadDiff(r.Context(), state.repo, target, req)
+	}
+	if err != nil {
+		b.readError(w, err)
+		return
+	}
+	if b.isStale(r, state, target) {
+		b.stale(w)
+		return
+	}
+	writeJSON(w, result)
+}
+
+func fileRequest(r *http.Request) browse.FileRequest {
+	query := r.URL.Query()
+	return browse.FileRequest{
+		Path: query.Get("path"), OldPath: query.Get("oldPath"),
+		Side: query.Get("side"), Compare: gitread.Comparison(query.Get("compare")),
+	}
+}
+
+func (b *browser) allowFile(w http.ResponseWriter, r *http.Request, state *viewRepository, target browse.Target, changes []gitread.Change, path string) bool {
+	if !target.Working || path == "" {
+		return true
+	}
+	if slices.ContainsFunc(changes, func(c gitread.Change) bool { return c.Path == path || c.OldPath == path }) {
+		return true
+	}
+	stages, err := state.repo.IndexStages(r.Context(), path)
+	if err != nil {
+		b.readError(w, err)
+		return false
+	}
+	for _, entry := range stages {
+		if entry != nil {
+			return true
+		}
+	}
+	http.Error(w, "file is absent from the selected worktree", http.StatusNotFound)
+	return false
+}
+
+func (s *viewRepository) committedDiff(ctx context.Context, target browse.Target) (browse.DiffResult, error) {
+	s.mu.Lock()
+	if s.fixedDiff.Files != nil && s.fixedOID == target.OID {
+		result := s.fixedDiff
+		s.mu.Unlock()
+		return result, nil
+	}
+	s.mu.Unlock()
+	result, err := browse.ReadDiff(ctx, s.repo, target, browse.FileRequest{Compare: gitread.Committed})
+	if err != nil {
+		return browse.DiffResult{}, err
+	}
+	s.mu.Lock()
+	s.fixedOID, s.fixedDiff = target.OID, result
+	s.mu.Unlock()
+	return result, nil
+}
+
+func committedChanges(diff browse.DiffResult) []gitread.Change {
+	changes := make([]gitread.Change, 0, len(diff.Files))
+	for _, file := range diff.Files {
+		changes = append(changes, gitread.Change{
+			Path: file.Path, OldPath: file.OldPath, Kind: file.Kind, Comparison: string(gitread.Committed),
+		})
+	}
+	return changes
 }
 
 func (b *browser) events(w http.ResponseWriter, r *http.Request, state *viewRepository) {

@@ -30,6 +30,27 @@ func TestPatchComparisonValues(t *testing.T) {
 	}
 }
 
+func TestPatchPinsSubmoduleFormat(t *testing.T) {
+	isolateGitEnv(t)
+	dir := filepath.Join(t.TempDir(), "repo")
+	initRepository(t, dir)
+	commitFile(t, dir, "a", "one\n", "one")
+	before := strings.TrimSpace(gitFixture(t, dir, "rev-parse", "HEAD"))
+	commitFile(t, dir, "b", "two\n", "two")
+	after := strings.TrimSpace(gitFixture(t, dir, "rev-parse", "HEAD"))
+	gitFixture(t, dir, "update-index", "--add", "--cacheinfo", "160000,"+before+",sub")
+	gitFixture(t, dir, "commit", "-qm", "add submodule")
+	gitFixture(t, dir, "update-index", "--cacheinfo", "160000,"+after+",sub")
+	gitFixture(t, dir, "config", "diff.submodule", "log")
+	patch, err := mustDiscover(t, dir).Patch(context.Background(), Staged, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(patch), "diff --git a/sub b/sub\n") {
+		t.Fatalf("unexpected Git patch: %s", patch)
+	}
+}
+
 func TestPatchStagedAndUnstaged(t *testing.T) {
 	isolateGitEnv(t)
 	root := filepath.Join(t.TempDir(), "repo")
