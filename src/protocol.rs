@@ -8,11 +8,17 @@ pub const PROTOCOL: u32 = 1;
 
 /// Names of the Server-Sent Events pushed by `GET /r/{id}/api/events`.
 pub mod event_stream {
-    /// `event: change` carries `{"version": "<16 hex chars>"}` when the repository
-    /// state changed; clients should refresh their view of the repository.
+    /// `event: change` carries the repository state version; clients should refresh their
+    /// view of the repository. The stream opens with a snapshot frame,
+    /// `{"version": "<16 hex chars>", "snapshot": true}`, holding the version observed at
+    /// connect time, so a client that reconnects learns about the changes it missed. Later
+    /// frames carry `{"version": "<16 hex chars>"}` for versions the client has not seen
+    /// and omit `snapshot`. When the repository's fingerprint cannot be read the version is
+    /// `"unknown"`.
     pub const CHANGE: &str = "change";
     /// `event: closed` carries `{}` right before the stream ends because the
-    /// repository registration was removed (for every tab and CLI session).
+    /// repository registration was removed (for every tab and CLI session). A server
+    /// shutdown ends the stream without this event.
     pub const CLOSED: &str = "closed";
 }
 

@@ -38,6 +38,8 @@ use crate::{
 const CHANGE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How often an open event stream refreshes its session deadline in the registry.
 const SESSION_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the shutdown loop re-reads the runtime metadata it republishes for later CLIs.
+const METADATA_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 struct Sessions {
     registry: Registry,
@@ -53,13 +55,19 @@ struct ServerState {
     closed: broadcast::Sender<String>,
     /// One shared fingerprint watcher per open registration, however many tabs subscribe.
     watchers: Watchers,
+    /// The exact `Authorization` header value, assembled once so no request pays a format.
+    authorization: Arc<str>,
     token: Arc<str>,
     changed: Arc<Notify>,
+    /// Fires once the server stops, so open event streams end their bodies instead of
+    /// holding the graceful shutdown open until it times out.
+    stopping: broadcast::Sender<()>,
 }
 
 impl ServerState {
     fn new(registry: Registry, token: String) -> Self {
         let (closed, _) = broadcast::channel(64);
+        let (stopping, _) = broadcast::channel(1);
         Self {
             sessions: Arc::new(tokio::sync::Mutex::new(Sessions {
                 registry,
@@ -67,9 +75,18 @@ impl ServerState {
             })),
             closed,
             watchers: Watchers::default(),
+            authorization: format!("Bearer {token}").into(),
             token: token.into(),
             changed: Arc::new(Notify::new()),
+            stopping,
         }
+    }
+
+    /// Wake every open event stream after `Sessions::stopping` was set, so the graceful
+    /// shutdown has no long-lived response left to drain.
+    fn notify_stopping(&self) {
+        // Only fails when nothing subscribes; the flag under the sessions lock still applies.
+        let _ = self.stopping.send(());
     }
 
     async fn lock(&self) -> Result<tokio::sync::MutexGuard<'_, Sessions>, Failure> {
@@ -115,32 +132,38 @@ impl ServerState {
 /// `git status` loop, and the task stops when its last subscriber disconnects.
 #[derive(Clone, Default)]
 struct Watchers {
-    active: Arc<tokio::sync::Mutex<HashMap<String, watch::Sender<Option<String>>>>>,
+    active: Arc<tokio::sync::Mutex<HashMap<String, Watcher>>>,
+}
+
+/// One repository's shared polling task and the channel it feeds.
+struct Watcher {
+    sender: watch::Sender<Option<String>>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl Watchers {
     /// Subscribe to a repository's changes, starting its shared watcher for the first
     /// subscriber. The returned receiver starts at the version observed right now.
     async fn subscribe(&self, id: &str, path: &FsPath) -> watch::Receiver<Option<String>> {
-        if let Some(sender) = self.active.lock().await.get(id) {
-            return sender.subscribe();
+        if let Some(receiver) = served_version(&mut *self.active.lock().await, id) {
+            return receiver;
         }
         // Re-stat outside the map lock: the fingerprint reads the repository and other
         // registrations must stay subscribable meanwhile.
         let baseline = repository_fingerprint(path).await;
         let mut active = self.active.lock().await;
-        if let Some(sender) = active.get(id) {
+        if let Some(receiver) = served_version(&mut active, id) {
             // Another tab started the watcher while this one measured a baseline.
-            return sender.subscribe();
+            return receiver;
         }
         let (sender, receiver) = watch::channel(baseline);
-        active.insert(id.to_owned(), sender.clone());
-        tokio::spawn(watch_repository_changes(
+        let task = tokio::spawn(watch_repository_changes(
             self.active.clone(),
             id.to_owned(),
             path.to_path_buf(),
-            sender,
+            sender.clone(),
         ));
+        active.insert(id.to_owned(), Watcher { sender, task });
         receiver
     }
 
@@ -150,10 +173,25 @@ impl Watchers {
     }
 }
 
+/// The channel a live watcher for `id` serves. A task that already ended can never publish
+/// again, so its entry is dropped and the caller starts a fresh watcher instead of handing
+/// out a channel nobody feeds.
+fn served_version(
+    active: &mut HashMap<String, Watcher>,
+    id: &str,
+) -> Option<watch::Receiver<Option<String>>> {
+    let watcher = active.get(id)?;
+    if !watcher.task.is_finished() {
+        return Some(watcher.sender.subscribe());
+    }
+    active.remove(id);
+    None
+}
+
 /// Poll one repository's fingerprint and publish every new version to its subscribers.
 /// The task ends, dropping its map entry, once the last subscriber is gone.
 async fn watch_repository_changes(
-    active: Arc<tokio::sync::Mutex<HashMap<String, watch::Sender<Option<String>>>>>,
+    active: Arc<tokio::sync::Mutex<HashMap<String, Watcher>>>,
     id: String,
     path: PathBuf,
     sender: watch::Sender<Option<String>>,
@@ -186,14 +224,14 @@ async fn watch_repository_changes(
 /// Drop the shared entry for `id` when nobody listens any more. Returns false when a
 /// subscriber arrived in the meantime, so the watcher keeps polling.
 async fn stop_watcher_if_idle(
-    active: &tokio::sync::Mutex<HashMap<String, watch::Sender<Option<String>>>>,
+    active: &tokio::sync::Mutex<HashMap<String, Watcher>>,
     id: &str,
     sender: &watch::Sender<Option<String>>,
 ) -> bool {
     let mut active = active.lock().await;
     if !active
         .get(id)
-        .is_some_and(|entry| entry.same_channel(sender))
+        .is_some_and(|entry| entry.sender.same_channel(sender))
     {
         // Superseded by a newer watcher: nothing left to publish.
         return true;
@@ -311,13 +349,12 @@ fn application(state: ServerState, host: String) -> Router {
 }
 
 async fn authorize(State(state): State<ServerState>, request: Request, next: Next) -> Response {
-    let expected = format!("Bearer {}", state.token);
-    if request
+    let presented = request
         .headers()
         .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        != Some(expected.as_str())
-    {
+        .map(HeaderValue::as_bytes)
+        .unwrap_or_default();
+    if !credentials_match(presented, state.authorization.as_bytes()) {
         return Failure(
             StatusCode::UNAUTHORIZED,
             "Local CLI authorization required".into(),
@@ -325,6 +362,16 @@ async fn authorize(State(state): State<ServerState>, request: Request, next: Nex
         .into_response();
     }
     next.run(request).await
+}
+
+/// Compare credentials without an early return, so response timing cannot reveal how much
+/// of the private token a caller guessed. Only the length stays observable.
+fn credentials_match(presented: &[u8], expected: &[u8]) -> bool {
+    let mut difference = presented.len() ^ expected.len();
+    for (index, byte) in expected.iter().enumerate() {
+        difference |= usize::from(presented.get(index).copied().unwrap_or(0) ^ byte);
+    }
+    difference == 0
 }
 
 async fn health(State(state): State<ServerState>) -> Result<Json<protocol::Health>, Failure> {
@@ -347,6 +394,7 @@ async fn shutdown_server(
     State(state): State<ServerState>,
 ) -> Result<Json<serde_json::Value>, Failure> {
     state.sessions.lock().await.stopping = true;
+    state.notify_stopping();
     state.changed.notify_one();
     Ok(Json(serde_json::json!({})))
 }
@@ -455,6 +503,8 @@ async fn events(
 ) -> Result<Response, Failure> {
     // Subscribe before mutating so a concurrent close cannot be missed.
     let closed = state.closed.subscribe();
+    // Subscribed here too: a stop that commits before the task starts still ends the stream.
+    let stopping = state.stopping.subscribe();
     let path = state.lock().await?.registry.repository(&id)?;
     // Subscribe to the repository's shared watcher before answering so a repository edited
     // right after the stream opens still produces a change event.
@@ -471,7 +521,7 @@ async fn events(
             .map_err(Failure::from)?;
     }
     tokio::spawn(stream_repository_events(
-        state, id, versions, closed, sender,
+        state, id, versions, closed, stopping, sender,
     ));
     Ok(Sse::new(EventStream(receiver))
         .keep_alive(KeepAlive::default())
@@ -493,6 +543,7 @@ async fn stream_repository_events(
     id: String,
     mut versions: watch::Receiver<Option<String>>,
     mut closed: broadcast::Receiver<String>,
+    mut stopping: broadcast::Receiver<()>,
     sender: mpsc::Sender<Result<Event, std::convert::Infallible>>,
 ) {
     let mut refresh = tokio::time::interval_at(
@@ -508,6 +559,10 @@ async fn stream_repository_events(
     if send_version(&sender, &version, true).await {
         loop {
             tokio::select! {
+                // The server is stopping: ending the body lets the graceful shutdown drain
+                // instead of waiting for this never-idle response to time out. A buffered
+                // notification still arrives when the stop lands before the task starts.
+                _ = stopping.recv() => break,
                 // The stream body was dropped (client disconnected); release its slot.
                 _ = sender.closed() => break,
                 changed = versions.changed() => match changed {
@@ -609,6 +664,10 @@ async fn repository_fingerprint(path: &FsPath) -> Option<String> {
         .ok()
 }
 
+/// How many changed paths one fingerprint stat-s before it relies on the status records
+/// alone. A huge dirty tree would otherwise cost thousands of stats on every poll.
+const MAX_STATUS_PATHS: usize = 1024;
+
 /// Hash the Git metadata and the working-tree entries named by `status`. A clean file
 /// edit changes the status records; saving an already-modified file again changes its
 /// size or modification time.
@@ -625,9 +684,14 @@ fn fingerprint(root: &FsPath, status: &[u8]) -> String {
     }
     hash_file(root, &mut hasher);
     hasher.write(status);
-    for relative in status_paths(status) {
-        hasher.write(relative.as_os_str().as_encoded_bytes());
-        hash_file(&root.join(relative), &mut hasher);
+    // Beyond the limit the status records alone decide, which still reports every edit Git
+    // names and only misses an in-place re-save of an already-changed file while the dirty
+    // tree stays that large.
+    if let Some(paths) = status_paths(status) {
+        for relative in paths {
+            hasher.write(relative.as_os_str().as_encoded_bytes());
+            hash_file(&root.join(&relative), &mut hasher);
+        }
     }
     format!("{:016x}", hasher.finish())
 }
@@ -697,28 +761,43 @@ async fn worktree_status(path: &FsPath) -> Vec<u8> {
 }
 
 /// The changed paths in `git status --porcelain=v1 -z` output. Rename and copy records
-/// carry the original path in the next NUL-separated record.
-fn status_paths(output: &[u8]) -> Vec<PathBuf> {
+/// carry the original path in the next NUL-separated record. `None` means the output names
+/// more than [`MAX_STATUS_PATHS`] paths, so the caller falls back to hashing the records.
+fn status_paths(output: &[u8]) -> Option<Vec<PathBuf>> {
     let mut records = output.split(|&byte| byte == 0);
     let mut paths = Vec::new();
     while let Some(record) = records.next() {
         if record.len() < 4 || record[2] != b' ' {
             continue;
         }
-        paths.push(PathBuf::from(
-            String::from_utf8_lossy(&record[3..]).into_owned(),
-        ));
+        paths.push(status_path(&record[3..]));
         if record[..2]
             .iter()
             .any(|letter| matches!(letter, b'R' | b'C'))
             && let Some(original) = records.next().filter(|record| !record.is_empty())
         {
-            paths.push(PathBuf::from(
-                String::from_utf8_lossy(original).into_owned(),
-            ));
+            paths.push(status_path(original));
+        }
+        if paths.len() > MAX_STATUS_PATHS {
+            return None;
         }
     }
-    paths
+    Some(paths)
+}
+
+/// One path from a status record. Git reports raw filesystem bytes on Unix, so keep them
+/// verbatim and let `stat` find the file even when its name is not UTF-8; other platforms
+/// only ever see the lossy UTF-8 Git writes there.
+fn status_path(record: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(record))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(record).into_owned())
+    }
 }
 
 fn hash_file(path: &FsPath, hasher: &mut impl Hasher) {
@@ -726,6 +805,12 @@ fn hash_file(path: &FsPath, hasher: &mut impl Hasher) {
         Ok(metadata) => {
             hasher.write_u8(1);
             hasher.write_u64(metadata.len());
+            // A chmod alone changes neither size nor mtime, so keep the mode as well.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                hasher.write_u32(metadata.permissions().mode());
+            }
             match metadata
                 .modified()
                 .ok()
@@ -809,24 +894,30 @@ async fn shutdown(state: ServerState, files: daemon::ServerFiles, port: u16) {
     };
     tokio::pin!(stop_signal);
     let mut metadata_error: Option<String> = None;
+    let mut next_metadata_check = Instant::now();
     loop {
         tokio::select! {
             _ = tick.tick() => {},
             _ = state.changed.notified() => {},
             _ = &mut stop_signal => {
                 state.sessions.lock().await.stopping = true;
+                state.notify_stopping();
                 return;
             }
         }
         // Temporary-directory cleanup can remove the token while this server keeps serving.
-        // Keep it published so a CLI started afterwards can still authenticate.
-        match daemon::ensure_metadata(&files, port, &state.token) {
-            Ok(()) => metadata_error = None,
-            Err(error) => {
-                let message = error.to_string();
-                if metadata_error.as_deref() != Some(&message) {
-                    eprintln!("gitto: could not republish the runtime metadata: {message}");
-                    metadata_error = Some(message);
+        // Keep it published so a CLI started afterwards can still authenticate, without
+        // re-reading and parsing the metadata file on every tick.
+        if Instant::now() >= next_metadata_check {
+            next_metadata_check = Instant::now() + METADATA_CHECK_INTERVAL;
+            match daemon::ensure_metadata(&files, port, &state.token) {
+                Ok(()) => metadata_error = None,
+                Err(error) => {
+                    let message = error.to_string();
+                    if metadata_error.as_deref() != Some(&message) {
+                        eprintln!("gitto: could not republish the runtime metadata: {message}");
+                        metadata_error = Some(message);
+                    }
                 }
             }
         }
@@ -834,6 +925,8 @@ async fn shutdown(state: ServerState, files: daemon::ServerFiles, port: u16) {
         let mut sessions = state.sessions.lock().await;
         if sessions.stopping || sessions.registry.should_shutdown(Instant::now()) {
             sessions.stopping = true;
+            drop(sessions);
+            state.notify_stopping();
             return;
         }
     }
@@ -1126,13 +1219,100 @@ mod tests {
     fn status_paths_include_nested_and_renamed_paths() {
         let paths = status_paths(b" M src/main.rs\0R  src/new.rs\0src/old.rs\0?? notes.txt\0");
         assert_eq!(
-            paths,
+            paths.unwrap(),
             [
                 PathBuf::from("src/main.rs"),
                 PathBuf::from("src/new.rs"),
                 PathBuf::from("src/old.rs"),
                 PathBuf::from("notes.txt"),
             ]
+        );
+    }
+
+    /// `count` porcelain ` M` records, formatted like Git writes them.
+    fn dirty_status(count: usize) -> Vec<u8> {
+        let mut output = Vec::new();
+        for index in 0..count {
+            output.extend_from_slice(format!(" M file-{index}\0").as_bytes());
+        }
+        output
+    }
+
+    #[test]
+    fn status_paths_stop_at_the_scan_limit() {
+        assert_eq!(
+            status_paths(&dirty_status(MAX_STATUS_PATHS)).unwrap().len(),
+            MAX_STATUS_PATHS
+        );
+        assert!(
+            status_paths(&dirty_status(MAX_STATUS_PATHS + 1)).is_none(),
+            "a dirty tree over the limit must fall back to hashing the records"
+        );
+    }
+
+    #[test]
+    fn an_over_limit_status_still_reports_the_changes_git_names() {
+        let tree = TempDirectory::new();
+        let before = fingerprint(&tree.0, &dirty_status(MAX_STATUS_PATHS + 1));
+        let after = fingerprint(&tree.0, &dirty_status(MAX_STATUS_PATHS + 2));
+        assert_ne!(before, after);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_records_keep_raw_path_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        // Some filesystems allow any byte but UTF-8, so a lossy conversion would name a
+        // different file and the fingerprint would never stat the real one.
+        let paths = status_paths(b" M caf\xff.txt\0").unwrap();
+        assert_eq!(paths[0].as_os_str().as_bytes(), b"caf\xff.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_detects_a_permission_change_on_a_modified_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = TempDirectory::new();
+        let file = tree.path("script.sh");
+        fs::write(&file, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let status = b" M script.sh\0";
+        let before = fingerprint(&tree.0, status);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_ne!(before, fingerprint(&tree.0, status));
+    }
+
+    #[test]
+    fn only_the_exact_authorization_header_is_accepted() {
+        let expected = b"Bearer secret";
+        assert!(credentials_match(expected, expected));
+        assert!(!credentials_match(b"Bearer secreT", expected));
+        assert!(!credentials_match(b"Bearer secre", expected));
+        assert!(!credentials_match(b"Bearer secret ", expected));
+        assert!(!credentials_match(b"", expected));
+    }
+
+    #[tokio::test]
+    async fn a_dead_watcher_task_is_replaced_by_the_next_subscriber() {
+        let tree = TempDirectory::new();
+        let watchers = Watchers::default();
+        let finished = tokio::spawn(async {});
+        while !finished.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let (sender, _) = watch::channel(None);
+        watchers.active.lock().await.insert(
+            "repo".into(),
+            Watcher {
+                sender,
+                task: finished,
+            },
+        );
+        // A finished task means nobody publishes on the stored channel any more.
+        watchers.subscribe("repo", &tree.0).await;
+        assert!(
+            !watchers.active.lock().await["repo"].task.is_finished(),
+            "a dead entry must be replaced by a running watcher"
         );
     }
 
@@ -1285,6 +1465,29 @@ mod tests {
             )
             .await;
         assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert!(json(response).await["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_registration_body_is_rejected_before_parsing() {
+        let fixture = TestApp::new();
+        // Larger than the extractor's default 2 MiB body limit.
+        let body = format!(
+            "{{\"path\":\"/tmp\",\"pad\":\"{}\"}}",
+            "x".repeat(3 * 1024 * 1024)
+        );
+        let response = fixture
+            .request(
+                "POST",
+                "/_gitto/repos",
+                &[
+                    ("Authorization", "Bearer test-secret"),
+                    ("Content-Type", "application/json"),
+                ],
+                &body,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert!(json(response).await["error"].is_string());
     }
 
@@ -1795,6 +1998,42 @@ mod tests {
         let reloaded =
             Registry::load(fixture.directory.join("registry.json"), Instant::now()).unwrap();
         assert_eq!(reloaded.list(Instant::now())[0].id, fixture.ids[1]);
+    }
+
+    #[tokio::test]
+    async fn stopping_ends_open_event_streams_so_the_drain_finishes() {
+        let fixture = TestApp::new();
+        create_repository(&fixture, "one");
+        let (mut body, _text) = open_stream(&fixture, &fixture.ids[0]).await;
+        assert_eq!(fixture.state.watchers.len().await, 1);
+        // The stream is long-lived: reading it is still pending before the stop.
+        let mut idle = String::new();
+        let pending =
+            tokio::time::timeout(Duration::from_millis(50), next_chunk(&mut body, &mut idle)).await;
+        assert!(pending.is_err(), "an idle event stream keeps its body open");
+
+        let response = fixture
+            .request(
+                "POST",
+                "/_gitto/shutdown",
+                &[("Authorization", "Bearer test-secret")],
+                "",
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // The body ends without the drain timeout having to cut it off.
+        let mut text = String::new();
+        let ended = tokio::time::timeout(Duration::from_secs(1), async {
+            while next_chunk(&mut body, &mut text).await {}
+        })
+        .await;
+        assert!(ended.is_ok(), "a stop must close open event streams");
+        assert!(
+            !text.contains("event: closed"),
+            "a server stop is not a repository removal"
+        );
+        wait_for_watchers(&fixture, 0).await;
     }
 
     #[tokio::test]
