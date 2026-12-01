@@ -1,11 +1,13 @@
 use super::{Error, Git, types::*};
 
-/// Largest offset `git log --skip` accepts; larger values are not integers to Git.
+/// Commit listing bounds `--skip` to a signed 32-bit integer; both `rev-list
+/// --count` and `log --skip` walk the whole history, so a page costs the same
+/// as a full walk.
 const MAX_OFFSET: usize = i32::MAX as usize;
 
 impl Git {
-    /// One page of the topological history under `query.revision`, counted with
-    /// `rev-list --count` so a page does not walk the whole history.
+    /// One page of the topological history under `query.revision`; the total
+    /// count and the page are two separate `git` walks over that history.
     pub async fn commits(&self, query: CommitsQuery) -> Result<History, Error> {
         if !(1..=100).contains(&query.limit) {
             return Err(Error::Invalid("limit must be between 1 and 100".into()));
@@ -78,14 +80,14 @@ fn parse_commit_details(output: &[u8]) -> Result<Vec<CommitInfo>, Error> {
             .map_err(|_| Error::Unsupported("Git commit time is not UTF-8".into()))?
             .parse()
             .map_err(|_| Error::Unsupported("Git commit time is malformed".into()))?;
-        let message = strip_record_newline(message)?;
+        let message = strip_record_newline(message);
         let summary = message.lines().next().unwrap_or("").to_owned();
         commits.push(CommitInfo {
             id,
             short_id,
             summary,
             message,
-            author: super::utf8(author)?.to_owned(),
+            author: String::from_utf8_lossy(author).into_owned(),
             time,
             parents: std::str::from_utf8(parents)
                 .map_err(|_| Error::Unsupported("Git commit parents are not UTF-8".into()))?
@@ -102,10 +104,12 @@ fn malformed() -> Error {
     Error::Unsupported("Git commit output is malformed".into())
 }
 
-/// Git appends a record newline after `%B`; strip exactly that one.
-fn strip_record_newline(message: &[u8]) -> Result<String, Error> {
+/// Git appends a record newline after `%B`; strip exactly that one. The
+/// message is display text, so non-UTF-8 bytes become replacement characters
+/// instead of failing the whole history page.
+fn strip_record_newline(message: &[u8]) -> String {
     let message = message.strip_suffix(b"\n").unwrap_or(message);
-    super::utf8(message).map(str::to_owned)
+    String::from_utf8_lossy(message).into_owned()
 }
 
 #[cfg(test)]
@@ -209,16 +213,19 @@ mod tests {
     }
 
     #[test]
-    fn non_utf8_metadata_is_rejected() {
+    fn non_utf8_metadata_becomes_replacement_characters() {
         let mut output = record(ID_A, "t", "1", "", "m");
         output[42] = 0xff; // corrupt the first author byte
-        assert!(parse_commit_details(&output).is_err());
+        let commit = &parse_commit_details(&output).unwrap()[0];
+        assert_eq!(commit.author, "\u{fffd}");
     }
 
     #[test]
-    fn non_utf8_messages_are_rejected() {
+    fn non_utf8_messages_become_replacement_characters() {
         let mut output = record(ID_A, "t", "1", "", "m");
         output[47] = 0xff; // corrupt the first message byte
-        assert!(parse_commit_details(&output).is_err());
+        let commit = &parse_commit_details(&output).unwrap()[0];
+        assert_eq!(commit.message, "\u{fffd}");
+        assert_eq!(commit.summary, "\u{fffd}");
     }
 }

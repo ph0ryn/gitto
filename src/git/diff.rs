@@ -13,10 +13,12 @@ struct RawRecord {
     new_path: String,
 }
 
-/// `git diff --numstat -z` record; `None` counts mark binary files.
+/// `git diff --numstat -z` record; `None` counts mark binary files. `old_path`
+/// is set only for renames and copies, whose record carries both sides.
 struct NumStat {
     added: Option<usize>,
     deleted: Option<usize>,
+    old_path: Option<String>,
     path: String,
 }
 
@@ -26,6 +28,12 @@ struct BufferDiff {
     additions: usize,
     deletions: usize,
     text: bool,
+}
+
+/// Whether each side of a buffer diff exists in the repository.
+struct BufferSides {
+    old: bool,
+    new: bool,
 }
 
 /// How one patch line was appended to the result.
@@ -164,24 +172,21 @@ impl Drop for TempFile {
 /// the file is created exclusively (`O_EXCL`) with owner-only permissions, so a
 /// symlink placed in the temporary directory beforehand cannot redirect it.
 async fn write_temp_file(bytes: &[u8]) -> Result<TempFile, Error> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let (file, path) = loop {
+    let (mut file, temp) = loop {
         let path = std::env::temp_dir().join(format!("gitto-diff-{}", temp_file_token()?));
-        match options.open(&path) {
-            Ok(file) => break (file, path),
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        match options.open(&path).await {
+            Ok(file) => break (file, TempFile(path)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
         }
     };
-    let mut file = tokio::fs::File::from_std(file);
+    // The temporary file is removed even when writing the content fails.
     file.write_all(bytes).await?;
-    Ok(TempFile(path))
+    Ok(temp)
 }
 
 /// Random token for a temporary file name; an attacker cannot pre-create it.
@@ -357,7 +362,13 @@ impl Git {
             .collect();
         let stats: Vec<NumStat> = stats
             .into_iter()
-            .filter(|stat| !conflicts.contains(&stat.path))
+            .filter(|stat| {
+                !conflicts.contains(&stat.path)
+                    && stat
+                        .old_path
+                        .as_ref()
+                        .is_none_or(|old| !conflicts.contains(old))
+            })
             .collect();
         if records.len() != stats.len() {
             return Err(Error::Unsupported("Git diff output is inconsistent".into()));
@@ -481,8 +492,8 @@ impl Git {
             .stdout
             .split(|&byte| byte == 0)
             .filter(|record| !record.is_empty())
-            .map(|path| super::utf8(path).map(str::to_owned))
-            .collect::<Result<_, _>>()?;
+            .map(display_path)
+            .collect();
         paths.sort();
         paths.dedup();
 
@@ -491,7 +502,9 @@ impl Git {
             if path_filter.is_some_and(|filter| filter != path) {
                 continue;
             }
-            super::validate_path(&path, false)?;
+            // Discovered names are not request input: a backslash is a valid
+            // file name on Linux, so only traversal and metadata are refused.
+            super::validate_discovered_path(&path)?;
             let full = self.root().join(&path);
             // A listed path can be gone or unreadable, and directories can appear
             // between the listing and the stat; neither may fail the whole diff.
@@ -682,6 +695,12 @@ impl Git {
                 binary: false,
                 too_large: false,
             };
+            // `cat-file --batch` reads one request per line, so a newline in the
+            // path would desync it; the conflict is listed without a patch.
+            if path.contains('\n') {
+                result.files.push(entry);
+                continue;
+            }
             let old = if compare_head {
                 self.cat_blob(&format!("{head}:{path}"), MAX_CONTENT)
                     .await?
@@ -691,7 +710,8 @@ impl Git {
                     None => None,
                 }
             };
-            let new = match self.worktree_file(&path, true).await {
+            let old_exists = old.is_some();
+            let new = match self.worktree_file(&path).await {
                 Ok(new) => Some(new),
                 Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error),
@@ -726,7 +746,10 @@ impl Git {
                     &path,
                     &old_bytes,
                     &new_bytes,
-                    new.is_some(),
+                    BufferSides {
+                        old: old_exists,
+                        new: new.is_some(),
+                    },
                     !stats_only,
                     result,
                 )
@@ -749,7 +772,7 @@ impl Git {
         path: &str,
         old_bytes: &[u8],
         new_bytes: &[u8],
-        new_exists: bool,
+        sides: BufferSides,
         append: bool,
         result: &mut DiffResult,
     ) -> Result<BufferDiff, Error> {
@@ -757,7 +780,7 @@ impl Git {
         let old_path = old.0.to_string_lossy().into_owned();
         // Use the real worktree file when possible so the patch shows the
         // actual path; otherwise diff a temporary copy.
-        let real_new = new_exists
+        let real_new = sides.new
             && tokio::fs::symlink_metadata(self.root().join(path))
                 .await
                 .map(|metadata| metadata.is_file())
@@ -778,22 +801,51 @@ impl Git {
             // `diff.mnemonicPrefix` must not change the header sides.
             "--src-prefix=a/",
             "--dst-prefix=b/",
+            // Both sides are paths, so a leading `-` must not read as an option.
+            "--",
             old_path.as_str(),
             new_path.as_str(),
         ];
+        // The patch compares copies, so its headers name the real paths; the
+        // temporary directory and its random names must not reach the API.
+        let headers = BufferHeaders::new(path, sides.old, sides.new);
         let mut stream = self.stream(&args).await?;
         let start = result.patch.len();
         let mut text = true;
+        let mut in_hunk = false;
         let mut additions = 0;
         let mut deletions = 0;
-        while let Some(line) = stream.next_line().await? {
+        while let Some(line) = stream.next_line(MAX_CONTENT).await? {
+            let command::Line::Content(line) = line else {
+                result.truncated = true;
+                break;
+            };
+            if line.starts_with(b"@@") {
+                in_hunk = true;
+            }
             if let Some((added, deleted)) = parse_hunk_header(&line) {
                 additions += added;
                 deletions += deleted;
             }
-            if !append || !text {
+            if !text {
                 continue;
             }
+            if !append {
+                // Statistics only need the encoding, the same check the
+                // appended patch applies line by line.
+                if std::str::from_utf8(&line).is_err() {
+                    text = false;
+                }
+                continue;
+            }
+            let line = if in_hunk {
+                line
+            } else {
+                match headers.replacement(&line) {
+                    Some(header) => header.as_bytes().to_vec(),
+                    None => line,
+                }
+            };
             match append_patch_line(result, &line) {
                 PatchLine::Appended => {}
                 PatchLine::Truncated => {
@@ -877,8 +929,8 @@ fn parse_raw_records(output: &[u8]) -> Result<Vec<RawRecord>, Error> {
             old_oid: super::utf8(old_oid)?.to_owned(),
             new_oid: super::utf8(new_oid)?.to_owned(),
             letter,
-            old_path: super::utf8(old_path)?.to_owned(),
-            new_path: super::utf8(new_path)?.to_owned(),
+            old_path: display_path(old_path),
+            new_path: display_path(new_path),
         });
     }
     Ok(records)
@@ -926,20 +978,22 @@ fn parse_numstat(output: &[u8]) -> Result<Vec<NumStat>, Error> {
         let added = count(fields.next().unwrap_or_default())?;
         let deleted = count(fields.next().unwrap_or_default())?;
         let path = fields.next().unwrap_or_default();
-        let path = if path.is_empty() {
-            tokens
+        let (old_path, path) = if path.is_empty() {
+            let old_path = tokens
                 .next()
                 .ok_or_else(|| Error::Unsupported("Git diff numstat output is malformed".into()))?;
-            tokens
+            let path = tokens
                 .next()
-                .ok_or_else(|| Error::Unsupported("Git diff numstat output is malformed".into()))?
+                .ok_or_else(|| Error::Unsupported("Git diff numstat output is malformed".into()))?;
+            (Some(display_path(old_path)), display_path(path))
         } else {
-            path
+            (None, display_path(path))
         };
         stats.push(NumStat {
             added,
             deleted,
-            path: super::utf8(path)?.to_owned(),
+            old_path,
+            path,
         });
     }
     Ok(stats)
@@ -964,8 +1018,12 @@ async fn next_git_section(
     skippable: &HashSet<String>,
 ) -> Result<Option<(Vec<u8>, String, String)>, Error> {
     loop {
-        let Some(line) = stream.next_line().await? else {
+        let Some(line) = stream.next_line(MAX_CONTENT).await? else {
             return Ok(None);
+        };
+        let command::Line::Content(line) = line else {
+            // No header line can exceed the cap, so a drained line is skipped.
+            continue;
         };
         if !is_boundary(&line) {
             continue;
@@ -988,7 +1046,10 @@ async fn next_git_section(
 
 /// Discard the body of the current section, stopping before the next header.
 async fn discard_section(stream: &mut command::LineStream) -> Result<(), Error> {
-    while let Some(line) = stream.next_line().await? {
+    while let Some(line) = stream.next_line(MAX_CONTENT).await? {
+        let command::Line::Content(line) = line else {
+            continue;
+        };
         if is_boundary(&line) {
             stream.push_back(line);
             return Ok(());
@@ -1082,7 +1143,14 @@ fn unquote(input: &[u8]) -> Option<(Vec<u8>, usize)> {
 
 fn strip_prefix_path(path: &[u8], prefix: &[u8]) -> Option<String> {
     let path = path.strip_prefix(prefix)?;
-    super::utf8(path).ok().map(str::to_owned)
+    Some(display_path(path))
+}
+
+/// Paths from Git output are display names: a non-UTF-8 name becomes
+/// replacement characters instead of failing the whole diff. Such a path no
+/// longer opens, so file reads for it take the ordinary `NotFound` route.
+fn display_path(path: &[u8]) -> String {
+    String::from_utf8_lossy(path).into_owned()
 }
 
 /// Classify one untracked file as a synthesized addition. Statistics always
@@ -1113,7 +1181,7 @@ fn untracked_entry(
         if too_large {
             String::new()
         } else if binary {
-            binary_untracked_patch(&path, mode, bytes)
+            binary_untracked_patch(&path, mode, bytes, size)
         } else {
             text_untracked_patch(&path, mode, bytes, text.unwrap_or_default())
         }
@@ -1131,18 +1199,20 @@ fn untracked_entry(
 }
 
 /// Unified diff body of a new file, in the form `git diff` prints for an
-/// addition.
+/// addition. An empty file has no hunks, so it carries no `---`/`+++` lines.
 fn text_untracked_patch(path: &str, mode: u32, bytes: &[u8], text: &str) -> String {
     let mut patch = format!(
-        "diff --git a/{path} b/{path}\nnew file mode {mode:06o}\nindex 0000000..{}\n",
+        "diff --git {} {}\nnew file mode {mode:06o}\nindex 0000000..{}\n",
+        prefixed_path("a/", path),
+        prefixed_path("b/", path),
         blob_hash(bytes)
     );
-    patch.push_str("--- /dev/null\n");
-    patch.push_str(&format!("+++ b/{path}\n"));
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     if lines.is_empty() {
         return patch;
     }
+    patch.push_str("--- /dev/null\n");
+    patch.push_str(&format!("+++ {}\n", prefixed_path("b/", path)));
     let count = lines.len();
     patch.push_str(&format!(
         "@@ -0,0 +1{} @@\n",
@@ -1162,11 +1232,114 @@ fn text_untracked_patch(path: &str, mode: u32, bytes: &[u8], text: &str) -> Stri
     patch
 }
 
-fn binary_untracked_patch(path: &str, mode: u32, bytes: &[u8]) -> String {
+fn binary_untracked_patch(path: &str, mode: u32, bytes: &[u8], size: u64) -> String {
+    // Content beyond `MAX_CONTENT` was never read, so its blob hash would be
+    // wrong; Git's own patch leaves the index line out in that case.
+    let index = if size > MAX_CONTENT as u64 {
+        String::new()
+    } else {
+        format!("index 0000000..{}\n", blob_hash(bytes))
+    };
     format!(
-        "diff --git a/{path} b/{path}\nnew file mode {mode:06o}\nindex 0000000..{}\nBinary files /dev/null and b/{path} differ\n",
-        blob_hash(bytes)
+        "diff --git {} {}\nnew file mode {mode:06o}\n{index}Binary files /dev/null and {} differ\n",
+        prefixed_path("a/", path),
+        prefixed_path("b/", path),
+        prefixed_path("b/", path)
     )
+}
+
+/// One side of a patch header: the prefix and path are C-quoted together, the
+/// way `git diff` prints them with `core.quotePath=false`.
+fn prefixed_path(prefix: &str, path: &str) -> String {
+    quote_patch_path(&format!("{prefix}{path}"))
+}
+
+/// `--no-index` header lines rewritten to the real repository path.
+struct BufferHeaders {
+    git: String,
+    old: String,
+    new: String,
+    binary: String,
+}
+
+impl BufferHeaders {
+    fn new(path: &str, old_exists: bool, new_exists: bool) -> Self {
+        let old = prefixed_path("a/", path);
+        let new = prefixed_path("b/", path);
+        Self {
+            git: format!("diff --git {old} {new}\n"),
+            old: if old_exists {
+                format!("--- {old}\n")
+            } else {
+                "--- /dev/null\n".to_owned()
+            },
+            new: if new_exists {
+                format!("+++ {new}\n")
+            } else {
+                "+++ /dev/null\n".to_owned()
+            },
+            binary: format!(
+                "Binary files {} and {} differ\n",
+                if old_exists {
+                    old
+                } else {
+                    "/dev/null".to_owned()
+                },
+                if new_exists {
+                    new
+                } else {
+                    "/dev/null".to_owned()
+                }
+            ),
+        }
+    }
+
+    /// Replacement for one of the header lines, if this is one.
+    fn replacement(&self, line: &[u8]) -> Option<&str> {
+        if line.starts_with(b"diff --git ") {
+            Some(&self.git)
+        } else if line.starts_with(b"--- ") {
+            Some(&self.old)
+        } else if line.starts_with(b"+++ ") {
+            Some(&self.new)
+        } else if line.starts_with(b"Binary files ") {
+            Some(&self.binary)
+        } else {
+            None
+        }
+    }
+}
+
+/// C-quote a path for patch text when it contains bytes Git would escape;
+/// ordinary UTF-8 names stay as written.
+fn quote_patch_path(path: &str) -> String {
+    let needs_quotes = path.chars().any(|character| {
+        matches!(character, '"' | '\\') || (character as u32) < 0x20 || character == '\u{7f}'
+    });
+    if !needs_quotes {
+        return path.to_owned();
+    }
+    let mut quoted = String::with_capacity(path.len() + 2);
+    quoted.push('"');
+    for character in path.chars() {
+        match character {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\u{7}' => quoted.push_str("\\a"),
+            '\u{8}' => quoted.push_str("\\b"),
+            '\u{c}' => quoted.push_str("\\f"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            '\u{b}' => quoted.push_str("\\v"),
+            control if (control as u32) < 0x20 || control == '\u{7f}' => {
+                quoted.push_str(&format!("\\{:03o}", control as u32));
+            }
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Abbreviated Git blob hash of the file content.
@@ -1270,8 +1443,13 @@ async fn append_section(
     start: usize,
 ) -> Result<Section, Error> {
     loop {
-        let Some(line) = stream.next_line().await? else {
+        let Some(line) = stream.next_line(MAX_CONTENT).await? else {
             return Ok(Section::Appended);
+        };
+        let command::Line::Content(line) = line else {
+            // One line beyond the patch budget: the rest stays unread.
+            result.truncated = true;
+            return Ok(Section::Truncated);
         };
         if is_boundary(&line) {
             stream.push_back(line);
@@ -1465,5 +1643,250 @@ mod tests {
 
         let unterminated = text_untracked_patch("new.txt", 0o100644, b"one", "one");
         assert!(unterminated.contains("\n@@ -0,0 +1 @@\n+one\n\\ No newline at end of file\n"));
+    }
+
+    #[test]
+    fn empty_untracked_patches_have_no_file_body_headers() {
+        let patch = text_untracked_patch("empty.txt", 0o100644, b"", "");
+        assert_eq!(
+            patch,
+            "diff --git a/empty.txt b/empty.txt\nnew file mode 100644\nindex 0000000..e69de29\n"
+        );
+        assert!(!patch.contains("--- "));
+        assert!(!patch.contains("+++ "));
+        assert!(!patch.contains("@@ "));
+    }
+
+    #[test]
+    fn oversized_binary_untracked_patches_omit_the_truncated_blob_hash() {
+        let bytes = b"\0x";
+        let small = binary_untracked_patch("image.png", 0o100644, bytes, bytes.len() as u64);
+        assert!(small.contains("\nindex 0000000.."));
+        assert!(small.contains("Binary files /dev/null and b/image.png differ"));
+        let large = binary_untracked_patch("image.png", 0o100644, bytes, MAX_CONTENT as u64 + 1);
+        assert!(!large.contains("\nindex "));
+        assert!(large.contains("Binary files /dev/null and b/image.png differ"));
+    }
+
+    #[test]
+    fn patch_paths_are_quoted_only_when_git_would_quote_them() {
+        assert_eq!(quote_patch_path("a/plain.txt"), "a/plain.txt");
+        assert_eq!(quote_patch_path("a/we ird.txt"), "a/we ird.txt");
+        assert_eq!(quote_patch_path("a/日本語.txt"), "a/日本語.txt");
+        assert_eq!(quote_patch_path("a/quo\"te"), "\"a/quo\\\"te\"");
+        assert_eq!(quote_patch_path("a/tab\tname"), "\"a/tab\\tname\"");
+        assert_eq!(quote_patch_path("a/back\\slash"), "\"a/back\\\\slash\"");
+        assert_eq!(quote_patch_path("a/\u{1}"), "\"a/\\001\"");
+        assert_eq!(quote_patch_path("a/\u{7f}"), "\"a/\\177\"");
+    }
+
+    #[test]
+    fn untracked_patches_quote_paths_git_would_escape() {
+        let patch = text_untracked_patch("quo\"te", 0o100644, b"one\n", "one\n");
+        assert!(patch.starts_with("diff --git \"a/quo\\\"te\" \"b/quo\\\"te\"\n"));
+        assert!(patch.contains("\n--- /dev/null\n+++ \"b/quo\\\"te\"\n"));
+        let binary = binary_untracked_patch("tab\tname", 0o100644, b"\0", 1);
+        assert!(binary.contains("Binary files /dev/null and \"b/tab\\tname\" differ"));
+    }
+
+    #[test]
+    fn buffer_headers_replace_both_temporary_copies_with_the_repository_path() {
+        let headers = BufferHeaders::new("src/note.txt", true, true);
+        assert_eq!(
+            headers.replacement(b"diff --git a/tmp/x b/tmp/y\n"),
+            Some("diff --git a/src/note.txt b/src/note.txt\n")
+        );
+        assert_eq!(
+            headers.replacement(b"--- a/tmp/x\n"),
+            Some("--- a/src/note.txt\n")
+        );
+        assert_eq!(
+            headers.replacement(b"+++ b/tmp/y\n"),
+            Some("+++ b/src/note.txt\n")
+        );
+        assert_eq!(
+            headers.replacement(b"index 1111111..2222222 100644\n"),
+            None
+        );
+
+        let removed = BufferHeaders::new("gone.txt", true, false);
+        assert_eq!(
+            removed.replacement(b"+++ b/tmp/y\n"),
+            Some("+++ /dev/null\n")
+        );
+        let added = BufferHeaders::new("new.txt", false, true);
+        assert_eq!(added.replacement(b"--- a/tmp/x\n"), Some("--- /dev/null\n"));
+        let quoted = BufferHeaders::new("tab\tname", true, true);
+        assert_eq!(
+            quoted.replacement(b"diff --git a/tmp/x b/tmp/y\n"),
+            Some("diff --git \"a/tab\\tname\" \"b/tab\\tname\"\n")
+        );
+        assert_eq!(
+            quoted.replacement(b"Binary files a/tmp/x and b/tmp/y differ\n"),
+            Some("Binary files \"a/tab\\tname\" and \"b/tab\\tname\" differ\n")
+        );
+        assert_eq!(
+            removed.replacement(b"Binary files a/tmp/x and b/tmp/y differ\n"),
+            Some("Binary files a/gone.txt and /dev/null differ\n")
+        );
+    }
+
+    fn diff_entry(path: &str) -> DiffEntry {
+        DiffEntry {
+            path: path.to_owned(),
+            old_path: None,
+            status: "modified",
+            additions: 0,
+            deletions: 0,
+            binary: false,
+            too_large: false,
+            patch: None,
+        }
+    }
+
+    #[test]
+    fn merge_entries_interleaves_by_path_and_keeps_tracked_first() {
+        let tracked = vec![diff_entry("a.txt"), diff_entry("c.txt")];
+        let synthesized = vec![diff_entry("b.txt"), diff_entry("c.txt")];
+        let merged = merge_entries(tracked, synthesized);
+        let paths: Vec<&str> = merged.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(paths, ["a.txt", "b.txt", "c.txt", "c.txt"]);
+        assert_eq!(merged[2].status, "modified");
+        assert!(merge_entries(Vec::new(), Vec::new()).is_empty());
+        assert_eq!(
+            merge_entries(Vec::new(), vec![diff_entry("only.txt")]).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn raw_records_parse_oids_statuses_and_rename_sides() {
+        let output = concat!(
+            ":100644 100755 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 M\0note.txt\0",
+            ":100644 100644 1111111111111111111111111111111111111111 0000000000000000000000000000000000000000 D\0gone.txt\0",
+            ":000000 100644 0000000000000000000000000000000000000000 3333333333333333333333333333333333333333 A\0new.txt\0",
+            ":100644 100644 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 R100\0old.txt\0new.txt\0",
+        )
+        .as_bytes();
+        let records = parse_raw_records(output).unwrap();
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[0].letter, b'M');
+        assert_eq!(records[0].old_path, "note.txt");
+        assert_eq!(records[0].new_path, "note.txt");
+        assert_eq!(records[1].letter, b'D');
+        assert_eq!(records[2].letter, b'A');
+        assert_eq!(records[3].letter, b'R');
+        assert_eq!(records[3].old_path, "old.txt");
+        assert_eq!(records[3].new_path, "new.txt");
+        assert_eq!(records[3].old_oid, "1".repeat(40));
+        assert!(parse_raw_records(b":100644 M\0x\0").is_err());
+    }
+
+    #[test]
+    fn raw_record_paths_keep_non_utf8_names_as_display_text() {
+        let output = b":100644 100644 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 M\0bad\xff.txt\0";
+        let records = parse_raw_records(output).unwrap();
+        assert_eq!(records[0].new_path, "bad\u{fffd}.txt");
+    }
+
+    #[test]
+    fn numstat_records_keep_counts_and_both_rename_sides() {
+        let output = concat!(
+            "1\t2\tnote.txt\0",
+            "-\t-\timage.png\0",
+            "3\t4\t\0old.txt\0new.txt\0",
+        )
+        .as_bytes();
+        let stats = parse_numstat(output).unwrap();
+        assert_eq!(stats.len(), 3);
+        assert_eq!(stats[0].added, Some(1));
+        assert_eq!(stats[0].deleted, Some(2));
+        assert_eq!(stats[0].old_path, None);
+        assert_eq!(stats[0].path, "note.txt");
+        assert_eq!(stats[1].added, None);
+        assert_eq!(stats[1].deleted, None);
+        assert_eq!(stats[1].path, "image.png");
+        assert_eq!(stats[2].old_path.as_deref(), Some("old.txt"));
+        assert_eq!(stats[2].path, "new.txt");
+        assert!(parse_numstat(b"x\t1\tfile\0").is_err());
+    }
+
+    #[test]
+    fn diff_git_headers_split_raw_quoted_and_renamed_paths() {
+        assert_eq!(
+            parse_diff_git_header(b"diff --git a/plain.txt b/plain.txt\n"),
+            Some(("plain.txt".to_owned(), "plain.txt".to_owned()))
+        );
+        // A path with a space is raw on both sides and split before the last space.
+        assert_eq!(
+            parse_diff_git_header(b"diff --git a/src/we ird.txt b/src/we ird.txt\n"),
+            Some(("src/we ird.txt".to_owned(), "src/we ird.txt".to_owned()))
+        );
+        assert_eq!(
+            parse_diff_git_header(b"diff --git a/old.txt b/new.txt\n"),
+            Some(("old.txt".to_owned(), "new.txt".to_owned()))
+        );
+        assert_eq!(
+            parse_diff_git_header(b"diff --git \"a/we\\\"ird\\t.txt\" \"b/we\\\"ird\\t.txt\"\n"),
+            Some(("we\"ird\t.txt".to_owned(), "we\"ird\t.txt".to_owned()))
+        );
+        // A raw side followed by a quoted side, as Git prints for a UTF-8 name
+        // when quoting is enabled.
+        assert_eq!(
+            parse_diff_git_header(
+                b"diff --git a/x.ts \"b/\\346\\227\\245\\346\\234\\254\\350\\252\\236.txt\"\n"
+            ),
+            Some(("x.ts".to_owned(), "日本語.txt".to_owned()))
+        );
+        assert_eq!(parse_diff_git_header(b"diff --git a/only.txt\n"), None);
+        assert_eq!(parse_diff_git_header(b"index 1111111..2222222\n"), None);
+    }
+
+    #[test]
+    fn header_sides_split_at_the_last_space_before_the_b_side() {
+        assert_eq!(
+            split_header_sides(b"a/we ird b/we ird"),
+            Some((b"a/we ird".to_vec(), b"b/we ird".to_vec()))
+        );
+        assert_eq!(
+            split_header_sides(b"a/x b/x"),
+            Some((b"a/x".to_vec(), b"b/x".to_vec()))
+        );
+        assert_eq!(split_header_sides(b"a/x"), None);
+    }
+
+    #[test]
+    fn unquote_decodes_git_c_style_escapes() {
+        assert_eq!(unquote(b"\"plain\""), Some((b"plain".to_vec(), 7)));
+        assert_eq!(
+            unquote(b"\"we\\\"ird\\t.txt\""),
+            Some((b"we\"ird\t.txt".to_vec(), 15))
+        );
+        assert_eq!(
+            unquote(b"\"a\\\\b\\n\\r\\a\\b\\f\\v\""),
+            Some((b"a\\b\n\r\x07\x08\x0c\x0b".to_vec(), 18))
+        );
+        // Octal bytes decode UTF-8 sequences, as Git writes them when quoting.
+        assert_eq!(
+            unquote(b"\"\\346\\227\\245\""),
+            Some(("日".as_bytes().to_vec(), 14))
+        );
+        assert_eq!(unquote(b"\"unterminated"), None);
+        assert_eq!(unquote(b"raw"), None);
+        assert_eq!(unquote(b"\"bad\\"), None);
+    }
+
+    #[test]
+    fn hunk_headers_report_added_and_deleted_line_counts() {
+        assert_eq!(parse_hunk_header(b"@@ -1,2 +3,4 @@\n"), Some((4, 2)));
+        assert_eq!(parse_hunk_header(b"@@ -1 +1 @@\n"), Some((1, 1)));
+        assert_eq!(parse_hunk_header(b"@@ -10 +10,0 @@\n"), Some((0, 1)));
+        assert_eq!(
+            parse_hunk_header(b"@@ -1,2 +3,4 @@ fn name()\n"),
+            Some((4, 2))
+        );
+        assert_eq!(parse_hunk_header(b"-old line\n"), None);
+        assert_eq!(parse_hunk_header(b"@@ malformed @@\n"), None);
+        assert_eq!(parse_hunk_header(b"@@ -\xff +1 @@\n"), None);
     }
 }

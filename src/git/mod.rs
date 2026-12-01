@@ -177,6 +177,22 @@ pub fn validate_path(path: &str, allow_empty: bool) -> Result<&Path, Error> {
     Ok(Path::new(path))
 }
 
+/// Validate a path that came from Git's own output rather than the request:
+/// such a path cannot leave the worktree, so only traversal and repository
+/// metadata are refused. A backslash is an ordinary file name on Linux.
+pub(crate) fn validate_discovered_path(path: &str) -> Result<(), Error> {
+    if path.is_empty()
+        || path
+            .split('/')
+            .any(|part| part == ".." || part.eq_ignore_ascii_case(".git"))
+    {
+        return Err(Error::Invalid(
+            "Expected a repository-relative path outside .git".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn utf8(bytes: &[u8]) -> Result<&str, Error> {
     std::str::from_utf8(bytes)
         .map_err(|_| Error::Unsupported("Git path or metadata is not UTF-8".into()))
@@ -227,5 +243,14 @@ mod tests {
             assert!(validate_path(path, false).is_err(), "{path:?}");
         }
         assert!(validate_path("", true).is_ok());
+    }
+
+    #[test]
+    fn discovered_paths_allow_backslashes_but_not_traversal() {
+        assert!(validate_discovered_path("src\\name.rs").is_ok());
+        assert!(validate_discovered_path("a/b").is_ok());
+        for path in ["../secret", "src/../secret", ".git/config", "a/.GIT/b", ""] {
+            assert!(validate_discovered_path(path).is_err(), "{path:?}");
+        }
     }
 }

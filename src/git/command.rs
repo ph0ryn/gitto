@@ -67,11 +67,31 @@ async fn pipes(child: &mut tokio::process::Child) -> Pipes {
 const REMOVED_ENV: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
     "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_NAMESPACE",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_CONFIG",
 ];
+
+/// `GIT_CONFIG_*` names present in the daemon's own environment: the family is
+/// generated per invocation, so it is collected once instead of on every
+/// command.
+fn config_env_names() -> &'static [std::ffi::OsString] {
+    static NAMES: std::sync::OnceLock<Vec<std::ffi::OsString>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        std::env::vars_os()
+            .map(|(name, _)| name)
+            .filter(|name| name.to_string_lossy().starts_with("GIT_CONFIG_"))
+            .collect()
+    })
+}
 
 impl Git {
     /// Build one read-only `git` invocation in the repository. The environment
@@ -86,6 +106,8 @@ impl Git {
             .current_dir(self.root())
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_LITERAL_PATHSPECS", "1")
+            // Never fetch missing objects from a partial clone's promisor.
+            .env("GIT_NO_LAZY_FETCH", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -93,12 +115,10 @@ impl Git {
         for name in REMOVED_ENV {
             command.env_remove(name);
         }
-        // `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*` and the config file overrides
-        // form a family of generated names.
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("GIT_CONFIG_") {
-                command.env_remove(name);
-            }
+        // `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`, and the
+        // config file overrides form a family of generated names.
+        for name in config_env_names() {
+            command.env_remove(name);
         }
         command
     }
@@ -234,17 +254,56 @@ pub(crate) struct LineStream {
     pending: Option<Vec<u8>>,
 }
 
+/// One stdout line read by `LineStream::next_line`.
+pub(crate) enum Line {
+    /// A complete line, including its trailing newline.
+    Content(Vec<u8>),
+    /// A line longer than the caller's cap; the rest was drained so the stream
+    /// stays line-aligned.
+    Overlong,
+}
+
 impl LineStream {
-    /// Next stdout line (bytes include the newline); `None` at end of stream.
-    pub(crate) async fn next_line(&mut self) -> Result<Option<Vec<u8>>, Error> {
+    /// Next stdout line (bytes include the newline), buffering at most `max`
+    /// bytes; `None` at end of stream. A longer line is drained without being
+    /// kept, so one huge minified file cannot allocate its full width.
+    pub(crate) async fn next_line(&mut self, max: usize) -> Result<Option<Line>, Error> {
         if let Some(line) = self.pending.take() {
-            return Ok(Some(line));
+            return Ok(Some(Line::Content(line)));
         }
         let mut line = Vec::new();
-        if self.reader.read_until(b'\n', &mut line).await? == 0 {
+        let mut overlong = false;
+        loop {
+            let buffer = self.reader.fill_buf().await?;
+            if buffer.is_empty() {
+                break;
+            }
+            let end = buffer
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(buffer.len(), |index| index + 1);
+            if !overlong {
+                if line.len() + end > max {
+                    overlong = true;
+                    line = Vec::new();
+                } else {
+                    line.extend_from_slice(&buffer[..end]);
+                }
+            }
+            let complete = buffer.get(end - 1) == Some(&b'\n');
+            self.reader.consume(end);
+            if complete {
+                break;
+            }
+        }
+        if line.is_empty() && !overlong {
             return Ok(None);
         }
-        Ok(Some(line))
+        Ok(Some(if overlong {
+            Line::Overlong
+        } else {
+            Line::Content(line)
+        }))
     }
 
     /// Put back one line, making it the next one returned.
@@ -306,6 +365,7 @@ mod tests {
         };
         assert_eq!(value("GIT_OPTIONAL_LOCKS").as_deref(), Some("0"));
         assert_eq!(value("GIT_LITERAL_PATHSPECS").as_deref(), Some("1"));
+        assert_eq!(value("GIT_NO_LAZY_FETCH").as_deref(), Some("1"));
         for name in REMOVED_ENV {
             assert!(
                 envs.iter()

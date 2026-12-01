@@ -29,6 +29,11 @@ fn parse_ls_tree_entries(output: &[u8]) -> Result<Vec<IndexEntry>, Error> {
         let mode = super::utf8(fields.next().unwrap_or_default())?;
         let object_type = super::utf8(fields.next().unwrap_or_default())?;
         let oid = super::utf8(fields.next().unwrap_or_default())?;
+        if object_type == "tree" {
+            return Err(Error::NotFound(
+                "Path is a directory in the revision".into(),
+            ));
+        }
         if object_type != "blob" && object_type != "commit" {
             return Err(Error::Unsupported("Unsupported Git tree entry".into()));
         }
@@ -123,7 +128,7 @@ impl Git {
                 if self.is_bare().await? {
                     return Err(Error::NoWorktree);
                 }
-                self.worktree_file(&query.path, true).await
+                self.worktree_file(&query.path).await
             }
             FileSource::Index => self.index_file(&query.path).await,
             FileSource::Commit => {
@@ -211,11 +216,7 @@ impl Git {
     }
 
     /// Worktree file content; symlinks show their target instead of being followed.
-    pub(crate) async fn worktree_file(
-        &self,
-        path: &str,
-        limited: bool,
-    ) -> Result<FileContent, Error> {
+    pub(crate) async fn worktree_file(&self, path: &str) -> Result<FileContent, Error> {
         let root = self.root();
         let entries = self.index_entries(path).await?;
         if let Some(entry) = entries.iter().find(|entry| entry.is_submodule()) {
@@ -240,36 +241,21 @@ impl Git {
         if metadata.file_type().is_symlink() {
             let target = tokio::fs::read_link(&full).await?;
             let bytes = super::path_text(&target)?.as_bytes();
-            return Ok(content_with_limit(
-                path.to_owned(),
-                bytes,
-                bytes.len() as u64,
-                limited,
-            ));
+            return Ok(content(path.to_owned(), bytes, bytes.len() as u64));
         }
         if !metadata.is_file() {
             return Err(Error::Invalid("Expected a regular file or symlink".into()));
         }
-        if limited && metadata.len() > MAX_CONTENT as u64 {
+        if metadata.len() > MAX_CONTENT as u64 {
             return Ok(content(path.to_owned(), &[], metadata.len()));
         }
         let mut bytes = Vec::new();
-        let take: u64 = if limited {
-            MAX_CONTENT as u64 + 1
-        } else {
-            u64::MAX
-        };
         tokio::fs::File::open(&full)
             .await?
-            .take(take)
+            .take(MAX_CONTENT as u64 + 1)
             .read_to_end(&mut bytes)
             .await?;
-        Ok(content_with_limit(
-            path.to_owned(),
-            &bytes,
-            bytes.len() as u64,
-            limited,
-        ))
+        Ok(content(path.to_owned(), &bytes, bytes.len() as u64))
     }
 }
 
@@ -295,11 +281,7 @@ pub(crate) fn binary_content(bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn content(path: String, bytes: &[u8], size: u64) -> FileContent {
-    content_with_limit(path, bytes, size, true)
-}
-
-fn content_with_limit(path: String, bytes: &[u8], size: u64, limited: bool) -> FileContent {
-    if limited && size > MAX_CONTENT as u64 {
+    if size > MAX_CONTENT as u64 {
         return FileContent {
             path,
             kind: "tooLarge",
@@ -393,20 +375,6 @@ mod tests {
         let large = content("large".into(), &[], MAX_CONTENT as u64 + 1);
         assert_eq!(large.kind, "tooLarge");
         assert!(large.content.is_none());
-    }
-
-    #[test]
-    fn statistics_content_keeps_large_text_while_preview_remains_limited() {
-        let bytes = vec![b'x'; MAX_CONTENT + 1];
-        let size = bytes.len() as u64;
-        assert_eq!(content("large".into(), &bytes, size).kind, "tooLarge");
-        let text = content_with_limit("large".into(), &bytes, size, false);
-        assert_eq!(text.kind, "text");
-        assert_eq!(text.content.unwrap().len(), bytes.len());
-        assert_eq!(
-            content_with_limit("binary".into(), b"a\0b", 3, false).kind,
-            "binary"
-        );
     }
 
     #[test]

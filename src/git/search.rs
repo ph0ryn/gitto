@@ -29,9 +29,13 @@ impl Git {
                 if !output.ok() {
                     return Err(super::command::failure(&output.stderr));
                 }
-                let mut candidates = grep_paths(&output.stdout, &format!("{revision}:"))?;
-                for path in candidates.drain(..) {
-                    super::validate_path(&path, false)?;
+                let (candidates, unreadable) = grep_paths(&output.stdout, &format!("{revision}:"))?;
+                result.skipped_files += unreadable;
+                for path in candidates {
+                    if super::validate_path(&path, false).is_err() {
+                        result.skipped_files += 1;
+                        continue;
+                    }
                     let file = self.commit_file_content(&revision, &path).await?;
                     append_search_file(&mut result, file, &query.query, &mut bytes);
                     if result.truncated {
@@ -52,12 +56,16 @@ impl Git {
                 if !output.ok() {
                     return Err(super::command::failure(&output.stderr));
                 }
-                let mut candidates = grep_paths(&output.stdout, "")?;
+                let (mut candidates, unreadable) = grep_paths(&output.stdout, "")?;
+                result.skipped_files += unreadable;
                 candidates.sort();
                 candidates.dedup();
                 for path in candidates {
-                    super::validate_path(&path, false)?;
-                    let file = self.worktree_file(&path, true).await?;
+                    if super::validate_path(&path, false).is_err() {
+                        result.skipped_files += 1;
+                        continue;
+                    }
+                    let file = self.worktree_file(&path).await?;
                     append_search_file(&mut result, file, &query.query, &mut bytes);
                     if result.truncated {
                         break;
@@ -94,9 +102,14 @@ impl Git {
 /// Paths from `grep -l -z`: `<prefix><path>\0` records; the tree-ish prefix is
 /// literal and can simply be cut off. Git adds nothing after the NUL, so the
 /// record is the path verbatim, including a trailing newline in the name.
-fn grep_paths(output: &[u8], prefix: &str) -> Result<Vec<String>, Error> {
+///
+/// Names the API cannot read are counted instead of returned: a non-UTF-8 name
+/// has no usable display path, and a newline would split the spec sent to
+/// `cat-file --batch` into two requests.
+fn grep_paths(output: &[u8], prefix: &str) -> Result<(Vec<String>, usize), Error> {
     let prefix = prefix.as_bytes();
     let mut paths = Vec::new();
+    let mut unreadable = 0;
     for record in output.split(|&byte| byte == 0) {
         if record.is_empty() {
             continue;
@@ -104,9 +117,12 @@ fn grep_paths(output: &[u8], prefix: &str) -> Result<Vec<String>, Error> {
         let Some(path) = record.strip_prefix(prefix) else {
             return Err(Error::Unsupported("Git grep output is malformed".into()));
         };
-        paths.push(super::utf8(path)?.to_owned());
+        match std::str::from_utf8(path) {
+            Ok(path) if !path.contains('\n') => paths.push(path.to_owned()),
+            _ => unreadable += 1,
+        }
     }
-    Ok(paths)
+    Ok((paths, unreadable))
 }
 
 /// Collect matches with merged two-line context into the search result,
@@ -191,22 +207,26 @@ mod tests {
     }
 
     #[test]
-    fn grep_paths_strip_the_treeish_prefix() {
+    fn grep_paths_strip_the_treeish_prefix_and_count_unreadable_names() {
         assert_eq!(
             grep_paths(b"HEAD:c.txt\0HEAD:renamed.txt\0", "HEAD:").unwrap(),
-            ["c.txt", "renamed.txt"]
+            (vec!["c.txt".to_owned(), "renamed.txt".to_owned()], 0)
         );
         assert_eq!(
             grep_paths(b"a.txt\0b.txt\0", "").unwrap(),
-            ["a.txt", "b.txt"]
+            (vec!["a.txt".to_owned(), "b.txt".to_owned()], 0)
         );
         assert_eq!(
             grep_paths(b"trailing\n\0plain\0", "").unwrap(),
-            ["trailing\n", "plain"]
+            (vec!["plain".to_owned()], 1)
         );
         assert_eq!(
             grep_paths(b"HEAD:trailing\n\0", "HEAD:").unwrap(),
-            ["trailing\n"]
+            (Vec::new(), 1)
+        );
+        assert_eq!(
+            grep_paths(b"bad\xff.txt\0plain\0", "").unwrap(),
+            (vec!["plain".to_owned()], 1)
         );
         assert!(grep_paths(b"other:x\0", "HEAD:").is_err());
     }

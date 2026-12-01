@@ -42,7 +42,10 @@ fn parse_tree_entries(output: &[u8], base_path: &str) -> Result<Vec<TreeEntry>, 
         }
         let (left, name) = split_once_tab(record)
             .ok_or_else(|| Error::Unsupported("Git tree output is malformed".into()))?;
-        let name = super::utf8(name)?;
+        // Names are display text: a non-UTF-8 name is replaced instead of
+        // failing the whole listing. The lossy path cannot be opened again, so
+        // the file and diff endpoints answer 404 for it.
+        let name = String::from_utf8_lossy(name);
         let mut fields = left.splitn(4, |&byte| byte == b' ');
         let mode = fields.next().unwrap_or_default();
         let object_type = fields.next().unwrap_or_default();
@@ -59,7 +62,7 @@ fn parse_tree_entries(output: &[u8], base_path: &str) -> Result<Vec<TreeEntry>, 
             _ => return Err(Error::Unsupported("Unsupported Git tree entry".into())),
         };
         let path = if base_path.is_empty() {
-            name.to_owned()
+            name.to_string()
         } else {
             format!("{base_path}/{name}")
         };
@@ -71,8 +74,8 @@ fn parse_tree_entries(output: &[u8], base_path: &str) -> Result<Vec<TreeEntry>, 
             _ => None,
         };
         entries.push(TreeEntry {
-            name: name.to_owned(),
-            path: super::path_text(std::path::Path::new(&path))?.to_owned(),
+            name: name.into_owned(),
+            path,
             kind,
             size,
         });
@@ -117,6 +120,14 @@ mod tests {
         let entries = parse_tree_entries(output, "").unwrap();
         assert_eq!(entries[0].name, "a\tb c.txt");
         assert_eq!(entries[0].path, "a\tb c.txt");
+    }
+
+    #[test]
+    fn non_utf8_tree_names_are_shown_with_replacement_characters() {
+        let output = b"100644 blob 3f9b3128787e7f84f5041a6037b4754831b3e80c       5\tbad\xff.txt\0";
+        let entries = parse_tree_entries(output, "dir").unwrap();
+        assert_eq!(entries[0].name, "bad\u{fffd}.txt");
+        assert_eq!(entries[0].path, "dir/bad\u{fffd}.txt");
     }
 
     #[test]
