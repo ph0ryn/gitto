@@ -113,39 +113,17 @@ func parseIndexTree(out []byte) ([]TreeEntry, error) {
 	byPath := make(map[string]stagedEntry, len(records))
 	order := make([]string, 0, len(records))
 	for _, record := range records {
-		meta, path, ok := strings.Cut(string(record), "\t")
-		if !ok {
-			return nil, fmt.Errorf("gitread: index tree: record %q has no path delimiter", record)
+		entry, err := parseIndexRecord(record)
+		if err != nil {
+			return nil, err
 		}
-		fields := strings.Split(meta, " ")
-		if len(fields) != 3 || fields[0] == "" || fields[1] == "" || fields[2] == "" {
-			return nil, fmt.Errorf("gitread: index tree: malformed metadata %q", meta)
-		}
-		mode, oid, stageText := fields[0], fields[1], fields[2]
-		if !isTreeMode(mode) {
-			return nil, fmt.Errorf("gitread: index tree: malformed mode %q", mode)
-		}
-		if !isFullObjectName(oid) {
-			return nil, fmt.Errorf("gitread: index tree: malformed object name %q", oid)
-		}
-		if len(stageText) != 1 || stageText[0] < '0' || stageText[0] > '3' {
-			return nil, fmt.Errorf("gitread: index tree: unexpected stage %q", stageText)
-		}
-		if path == "" {
-			return nil, fmt.Errorf("gitread: index tree: record %q has no path", record)
-		}
-		stage := int(stageText[0] - '0')
-
+		path := entry.entry.Path
 		current, seen := byPath[path]
 		if !seen {
 			order = append(order, path)
-			byPath[path] = stagedEntry{entry: TreeEntry{Path: path, Mode: mode, OID: oid}, stage: stage}
-			continue
 		}
-		if indexStageRank[stage] < indexStageRank[current.stage] {
-			current.entry = TreeEntry{Path: path, Mode: mode, OID: oid}
-			current.stage = stage
-			byPath[path] = current
+		if !seen || indexStageRank[entry.stage] < indexStageRank[current.stage] {
+			byPath[path] = entry
 		}
 	}
 
@@ -154,6 +132,22 @@ func parseIndexTree(out []byte) ([]TreeEntry, error) {
 		entries = append(entries, byPath[path].entry)
 	}
 	return entries, nil
+}
+
+func parseIndexRecord(record []byte) (stagedEntry, error) {
+	meta, path, ok := strings.Cut(string(record), "\t")
+	if !ok || path == "" {
+		return stagedEntry{}, fmt.Errorf("gitread: index tree: record %q has no path", record)
+	}
+	fields := strings.Split(meta, " ")
+	if len(fields) != 3 || !isTreeMode(fields[0]) || !fullOID(fields[1]) ||
+		len(fields[2]) != 1 || fields[2][0] < '0' || fields[2][0] > '3' {
+		return stagedEntry{}, fmt.Errorf("gitread: index tree: malformed metadata %q", meta)
+	}
+	return stagedEntry{
+		entry: TreeEntry{Path: path, Mode: fields[0], OID: fields[1]},
+		stage: int(fields[2][0] - '0'),
+	}, nil
 }
 
 // splitNULRecords splits NUL-delimited machine output into its records. Every
