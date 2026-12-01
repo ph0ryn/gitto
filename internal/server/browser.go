@@ -1,0 +1,308 @@
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ph0ryn/gitto/internal/browse"
+	"github.com/ph0ryn/gitto/internal/gitread"
+	"github.com/ph0ryn/gitto/internal/workspace"
+)
+
+type browser struct {
+	registry *workspace.Registry
+	monitor  *workspace.Monitor
+	epoch    string
+	mu       sync.Mutex
+	repos    map[string]*viewRepository
+}
+
+type viewRepository struct {
+	repo  gitread.Repository
+	watch workspace.WatchTarget
+	mu    sync.Mutex
+	live  *overview
+}
+
+type overview struct {
+	Root       string           `json:"root"`
+	Name       string           `json:"name"`
+	Target     browse.Target    `json:"target"`
+	Refs       []gitread.Ref    `json:"refs"`
+	Changes    []gitread.Change `json:"changes"`
+	Generation string           `json:"generation"`
+}
+
+// NewBrowser creates the read-only, same-origin HTTP handler for a server run.
+func NewBrowser(host string, registry *workspace.Registry, monitor *workspace.Monitor, assets fs.FS) http.Handler {
+	b := &browser{
+		registry: registry, monitor: monitor, epoch: rand.Text(),
+		repos: make(map[string]*viewRepository),
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/w/{id}/view", b.request(b.view))
+	mux.HandleFunc("GET /api/w/{id}/tree", b.request(b.tree))
+	mux.HandleFunc("GET /api/w/{id}/history", b.request(b.history))
+	mux.HandleFunc("GET /api/w/{id}/events", b.request(b.events))
+	mux.HandleFunc("/api/", http.NotFound)
+	if assets != nil {
+		page := func(w http.ResponseWriter, r *http.Request) {
+			data, err := fs.ReadFile(assets, "index.html")
+			if err != nil {
+				http.Error(w, "web viewer is unavailable", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+			_, _ = w.Write(data)
+		}
+		mux.HandleFunc("GET /{$}", page)
+		mux.HandleFunc("GET /w/{id}", page)
+		mux.Handle("GET /assets/", http.FileServerFS(assets))
+		mux.Handle("GET /favicon.ico", http.FileServerFS(assets))
+		mux.Handle("GET /gitto.png", http.FileServerFS(assets))
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		origin := r.Header.Get("Origin")
+		if r.Host != host || (origin != "" && origin != "http://"+host) ||
+			(strings.HasPrefix(r.URL.Path, "/api/") && r.Header.Get("Sec-Fetch-Site") == "cross-site") {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (b *browser) request(next func(http.ResponseWriter, *http.Request, *viewRepository)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		entry, found := b.registry.Get(id)
+		if !found {
+			http.Error(w, "worktree is not registered", http.StatusNotFound)
+			return
+		}
+		state, err := b.repository(r.Context(), entry)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+			return
+		}
+		next(w, r, state)
+	}
+}
+
+func (b *browser) repository(ctx context.Context, entry workspace.Entry) (*viewRepository, error) {
+	b.mu.Lock()
+	state := b.repos[entry.ID]
+	b.mu.Unlock()
+	if state != nil {
+		return state, nil
+	}
+	repo, err := gitread.Discover(ctx, entry.Root)
+	if err != nil {
+		return nil, err
+	}
+	if repo.Root != entry.Root || repo.Bare != entry.Bare {
+		return nil, fmt.Errorf("registered worktree changed at %s", entry.Root)
+	}
+	state = &viewRepository{
+		repo:  repo,
+		watch: workspace.WatchTarget{Root: repo.Root, Bare: repo.Bare, GitDir: repo.GitDir, CommonDir: repo.CommonDir},
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if existing := b.repos[entry.ID]; existing != nil {
+		return existing, nil
+	}
+	b.repos[entry.ID] = state
+	return state, nil
+}
+
+func (b *browser) generation(state *viewRepository) string {
+	return b.generationValue(b.monitor.Generation(state.watch))
+}
+
+func (b *browser) generationValue(value uint64) string {
+	return b.epoch + "/" + strconv.FormatUint(value, 10)
+}
+
+func (b *browser) view(w http.ResponseWriter, r *http.Request, state *viewRepository) {
+	ctx := r.Context()
+	q := r.URL.Query()
+	generation := b.generation(state)
+	target, err := browse.Resolve(ctx, state.repo, browse.Selector{Kind: q.Get("kind"), Name: q.Get("name")})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	refs, err := state.repo.Refs(ctx)
+	if err != nil {
+		b.readError(w, err)
+		return
+	}
+	var changes []gitread.Change
+	if target.Working {
+		changes, err = state.repo.Status(ctx)
+		if err != nil {
+			b.readError(w, err)
+			return
+		}
+	}
+	if generation != b.generation(state) {
+		b.stale(w)
+		return
+	}
+	data := overview{
+		Root: state.repo.Root, Name: filepath.Base(state.repo.Root), Target: target,
+		Refs: append([]gitread.Ref{}, refs...), Changes: append([]gitread.Change{}, changes...), Generation: generation,
+	}
+	if target.Working {
+		state.mu.Lock()
+		state.live = &data
+		state.mu.Unlock()
+	}
+	writeJSON(w, data)
+}
+
+func (b *browser) readTarget(w http.ResponseWriter, r *http.Request, state *viewRepository) (browse.Target, []gitread.Change, bool) {
+	q := r.URL.Query()
+	working, err := strconv.ParseBool(q.Get("working"))
+	if err != nil {
+		http.Error(w, "invalid target", http.StatusBadRequest)
+		return browse.Target{}, nil, false
+	}
+	target := browse.Target{Working: working, OID: q.Get("oid")}
+	if !working {
+		return target, nil, true
+	}
+	generation := q.Get("generation")
+	state.mu.Lock()
+	data := state.live
+	state.mu.Unlock()
+	if data == nil || generation != data.Generation || target.OID != data.Target.OID || generation != b.generation(state) {
+		b.stale(w)
+		return browse.Target{}, nil, false
+	}
+	return data.Target, data.Changes, true
+}
+
+func (b *browser) tree(w http.ResponseWriter, r *http.Request, state *viewRepository) {
+	target, changes, ok := b.readTarget(w, r, state)
+	if !ok {
+		return
+	}
+	dir := r.URL.Query().Get("dir")
+	if dir != "" && (!fs.ValidPath(dir) || dir == ".") {
+		http.Error(w, "invalid directory", http.StatusBadRequest)
+		return
+	}
+	nodes, err := browse.ListTree(r.Context(), state.repo, target, dir, changes)
+	if err != nil {
+		b.readError(w, err)
+		return
+	}
+	if b.isStale(r, state, target) {
+		b.stale(w)
+		return
+	}
+	writeJSON(w, map[string][]browse.Node{"nodes": nodes})
+}
+
+func (b *browser) history(w http.ResponseWriter, r *http.Request, state *viewRepository) {
+	q := r.URL.Query()
+	offset := 0
+	if text := q.Get("offset"); text != "" {
+		value, err := strconv.Atoi(text)
+		if err != nil || value < 0 {
+			http.Error(w, "invalid history offset", http.StatusBadRequest)
+			return
+		}
+		offset = value
+	}
+	const pageSize = 50
+	commits, err := state.repo.History(r.Context(), q.Get("oid"), offset, pageSize+1)
+	if err != nil {
+		b.readError(w, err)
+		return
+	}
+	hasMore := len(commits) > pageSize
+	if hasMore {
+		commits = commits[:pageSize]
+	}
+	writeJSON(w, struct {
+		Commits []gitread.Commit `json:"commits"`
+		HasMore bool             `json:"hasMore"`
+	}{append([]gitread.Commit{}, commits...), hasMore})
+}
+
+func (b *browser) events(w http.ResponseWriter, r *http.Request, state *viewRepository) {
+	rc := http.NewResponseController(w)
+	updates, release, err := b.monitor.Subscribe(state.watch)
+	if err != nil {
+		w.Header().Set("Content-Type", "text/event-stream")
+		sendEvent(w, b.generation(state), err)
+		return
+	}
+	defer release()
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("X-Accel-Buffering", "no")
+	sendEvent(w, b.generation(state), nil)
+	if err := rc.Flush(); err != nil {
+		return
+	}
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case update, open := <-updates:
+			if !open {
+				return
+			}
+			sendEvent(w, b.generationValue(update.Generation), update.Err)
+		case <-heartbeat.C:
+			_, _ = fmt.Fprint(w, ": heartbeat\n\n")
+		}
+		if err := rc.Flush(); err != nil {
+			return
+		}
+	}
+}
+
+func sendEvent(w http.ResponseWriter, generation string, err error) {
+	event := map[string]string{"generation": generation}
+	if err != nil {
+		event["error"] = err.Error()
+	}
+	data, _ := json.Marshal(event)
+	_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
+}
+
+func (b *browser) isStale(r *http.Request, state *viewRepository, target browse.Target) bool {
+	return target.Working && r.URL.Query().Get("generation") != b.generation(state)
+}
+
+func (b *browser) stale(w http.ResponseWriter) {
+	http.Error(w, "worktree changed; refresh the view", http.StatusConflict)
+}
+
+func (b *browser) readError(w http.ResponseWriter, err error) {
+	http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+}
+
+func writeJSON(w http.ResponseWriter, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(payload)
+}

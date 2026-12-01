@@ -178,8 +178,14 @@ func serve(state string) error {
 	if err != nil {
 		return err
 	}
+	monitor, err := workspace.NewMonitor()
+	if err != nil {
+		return err
+	}
+	defer monitor.Close()
 	mux := http.NewServeMux()
 	mux.Handle("/control/", server.NewControl(listenAddr, secret, registry))
+	mux.Handle("/", server.NewBrowser(listenAddr, registry, monitor, nil))
 	httpServer := &http.Server{
 		Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second,
 	}
