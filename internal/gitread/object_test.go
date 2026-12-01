@@ -68,3 +68,35 @@ func TestReadGitObjectFromNamedVersions(t *testing.T) {
 		t.Fatal("batch read accepted a missing object")
 	}
 }
+
+func TestObjectCacheKeepsBytesIndependentOfModeAndCallers(t *testing.T) {
+	isolateGitEnv(t)
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "repo")
+	initRepository(t, dir)
+	commitFile(t, dir, "body", "bytes\n", "one")
+	repo := mustDiscover(t, dir).WithObjectCache()
+	head, err := repo.Head(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := repo.CommitEntry(ctx, head.OID, "body")
+	if err != nil || entry == nil {
+		t.Fatalf("commit entry = %+v, %v", entry, err)
+	}
+	first, err := repo.ReadObject(ctx, *entry, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Content[0] = 'x'
+	link := *entry
+	link.Mode = "120000"
+	second, err := repo.ReadObject(ctx, link, 100)
+	if err != nil || second.Kind != "symlink" || string(second.Content) != "bytes\n" {
+		t.Fatalf("cached read = %+v, %v", second, err)
+	}
+	limited, err := repo.ReadObject(ctx, *entry, 1)
+	if err != nil || !limited.Truncated || len(limited.Content) != 0 || limited.Size != 6 {
+		t.Fatalf("cached limited read = %+v, %v", limited, err)
+	}
+}

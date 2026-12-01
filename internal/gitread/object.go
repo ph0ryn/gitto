@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Object is the body of a Git tree or index entry. A limit is checked before
@@ -16,6 +17,39 @@ type Object struct {
 	Content   []byte
 	Size      int64
 	Truncated bool
+}
+
+type objectCache struct {
+	mu    sync.Mutex
+	blobs map[string][]byte
+}
+
+// WithObjectCache reuses small immutable blobs across reads of a repository.
+func (repo Repository) WithObjectCache() Repository {
+	repo.objects = &objectCache{blobs: make(map[string][]byte)}
+	return repo
+}
+
+func (c *objectCache) get(oid string) ([]byte, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	data, found := c.blobs[oid]
+	return data, found
+}
+
+func (c *objectCache) put(oid string, data []byte) {
+	if c == nil || len(data) > 1<<20 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.blobs) >= 16 {
+		clear(c.blobs)
+	}
+	c.blobs[oid] = bytes.Clone(data)
 }
 
 // CommitEntry locates one exact repository-relative path in a commit.
@@ -89,6 +123,14 @@ func (repo Repository) ReadObject(ctx context.Context, entry TreeEntry, limit in
 		}
 		return object, nil
 	}
+	if data, found := repo.objects.get(entry.OID); found {
+		object.Size = int64(len(data))
+		object.Truncated = object.Size > limit
+		if !object.Truncated {
+			object.Content = bytes.Clone(data)
+		}
+		return object, nil
+	}
 	out, err := repo.Run(ctx, "cat-file", "-s", entry.OID)
 	if err != nil {
 		return Object{}, err
@@ -108,6 +150,7 @@ func (repo Repository) ReadObject(ctx context.Context, entry TreeEntry, limit in
 	if int64(len(object.Content)) != object.Size {
 		return Object{}, fmt.Errorf("gitread: unexpected object length for %s", entry.OID)
 	}
+	repo.objects.put(entry.OID, object.Content)
 	return object, nil
 }
 

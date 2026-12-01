@@ -289,7 +289,7 @@ func TestPatchBinaryDisablesTextconvAndExternalDiff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Patch(binary): %v", err)
 	}
-	assertPatchContains(t, patch, "GIT binary patch", "+changed")
+	assertPatchContains(t, patch, "Binary files ", "+changed")
 	assertPatchExcludes(t, patch, "TEXTCONV-RAN", "EXTERNAL-DIFF-RAN")
 }
 

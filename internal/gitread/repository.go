@@ -36,6 +36,7 @@ type Repository struct {
 	GitDir    string
 	CommonDir string
 	Bare      bool
+	objects   *objectCache
 }
 
 // Discover resolves the repository that contains path.

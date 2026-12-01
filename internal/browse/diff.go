@@ -78,7 +78,7 @@ const (
 //
 // The input is the output of one Repository.Patch call, so the diff options are
 // known: a/ and b/ prefixes, core.quotePath=false, full index lines, three lines
-// of context with no inter-hunk context, binary payloads and rename detection.
+// of context with no inter-hunk context, binary markers and rename detection.
 // Paths are taken from the headers Git writes for each section and are never
 // guessed from a pattern. Git's C quoting is decoded, so a tab, newline, quote,
 // backslash or non-ASCII byte in a name survives; an escape outside the set Git

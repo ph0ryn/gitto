@@ -123,7 +123,7 @@ func (b *browser) repository(ctx context.Context, entry workspace.Entry) (*viewR
 		return nil, fmt.Errorf("registered worktree changed at %s", entry.Root)
 	}
 	state = &viewRepository{
-		repo:  repo,
+		repo:  repo.WithObjectCache(),
 		watch: workspace.WatchTarget{Root: repo.Root, Bare: repo.Bare, GitDir: repo.GitDir, CommonDir: repo.CommonDir},
 	}
 	b.mu.Lock()

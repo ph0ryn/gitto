@@ -29,7 +29,7 @@ const (
 
 // patchOptions are the diff options every patch read shares. They make the
 // bytes independent of the user's diff configuration: no color, no external
-// diff driver, no textconv filter, full object names, binary payloads and the
+// diff driver, no textconv filter, full object names, and the
 // usual a/ and b/ prefixes. Rename detection is requested explicitly so a
 // rename is a rename regardless of the configured default.
 var patchOptions = []string{
@@ -37,7 +37,6 @@ var patchOptions = []string{
 	"--no-color",
 	"--no-ext-diff",
 	"--no-textconv",
-	"--binary",
 	"--full-index",
 	"--find-renames",
 	"--src-prefix=a/",
@@ -51,8 +50,8 @@ var patchOptions = []string{
 //
 // paths are literal pathspecs: a path is matched as written, without glob or
 // magic interpretation, and an empty list means the whole repository. The
-// returned bytes are not parsed, so a binary change carries Git's binary patch
-// payload and a rename carries its rename headers.
+// returned bytes are not parsed, so a binary change carries Git's binary-file
+// marker and a rename carries its rename headers.
 //
 // Staged reads HEAD to index and Unstaged reads index to worktree; oid is
 // unused for both, and an unborn HEAD still works for Staged. Committed reads
