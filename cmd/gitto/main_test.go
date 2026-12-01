@@ -33,3 +33,15 @@ func TestValidWorktreeID(t *testing.T) {
 		}
 	}
 }
+
+func TestApplicationAddress(t *testing.T) {
+	for input, want := range map[string]string{
+		"": "127.0.0.1:47319", "49152": "127.0.0.1:49152",
+		"0": "", "65536": "", "0.0.0.0:9000": "", "bad": "",
+	} {
+		got, err := applicationAddress(input)
+		if got != want || ((err != nil) != (want == "")) {
+			t.Errorf("applicationAddress(%q) = %q, %v; want %q", input, got, err, want)
+		}
+	}
+}

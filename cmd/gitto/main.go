@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,9 +23,8 @@ import (
 )
 
 const (
-	listenAddr = "127.0.0.1:47319"
-	baseURL    = "http://" + listenAddr
-	secretName = "control.key"
+	defaultPort = "47319"
+	secretName  = "control.key"
 )
 
 func main() {
@@ -47,8 +47,12 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	address, err := applicationAddress(os.Getenv("GITTO_TEST_PORT"))
+	if err != nil {
+		return err
+	}
 	if args[0] == "serve" {
-		return serve(state)
+		return serve(state, address)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -57,12 +61,24 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	url, err := registerWorktree(ctx, state, repo.Root)
+	url, err := registerWorktree(ctx, state, "http://"+address, repo.Root)
 	if err != nil {
 		return err
 	}
 	fmt.Println(url)
 	return openBrowser(url)
+}
+
+func applicationAddress(testPort string) (string, error) {
+	port := defaultPort
+	if testPort != "" {
+		value, err := strconv.ParseUint(testPort, 10, 16)
+		if err != nil || value == 0 {
+			return "", errors.New("invalid GITTO_TEST_PORT")
+		}
+		port = strconv.FormatUint(value, 10)
+	}
+	return net.JoinHostPort("127.0.0.1", port), nil
 }
 
 func stateDirectory() (string, error) {
@@ -84,7 +100,7 @@ func stateDirectory() (string, error) {
 	return dir, nil
 }
 
-func registerWorktree(ctx context.Context, state, root string) (string, error) {
+func registerWorktree(ctx context.Context, state, baseURL, root string) (string, error) {
 	lock := flock.New(filepath.Join(state, "startup.lock"))
 	defer lock.Close()
 	locked, err := lock.TryLockContext(ctx, 25*time.Millisecond)
@@ -104,7 +120,7 @@ func registerWorktree(ctx context.Context, state, root string) (string, error) {
 		if !connectionRefused(err) {
 			return "", err
 		}
-		if err := startDaemon(ctx, client, state, secret); err != nil {
+		if err := startDaemon(ctx, client, state, baseURL, secret); err != nil {
 			return "", err
 		}
 	}
@@ -122,7 +138,7 @@ var worktreeID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 func validWorktreeID(id string) bool { return worktreeID.MatchString(id) }
 
-func startDaemon(ctx context.Context, client *http.Client, state, secret string) error {
+func startDaemon(ctx context.Context, client *http.Client, state, baseURL, secret string) error {
 	executable, err := os.Executable()
 	if err != nil {
 		return err
@@ -164,7 +180,7 @@ func startDaemon(ctx context.Context, client *http.Client, state, secret string)
 	}
 }
 
-func serve(state string) error {
+func serve(state, listenAddr string) error {
 	listener, err := net.Listen("tcp4", listenAddr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", listenAddr, err)
