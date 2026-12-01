@@ -521,6 +521,25 @@ describe("Repository session", () => {
     expect(document.body).not.toHaveTextContent("hello-gitto");
   });
 
+  it("explains an invalid repository URL instead of rendering a blank page", async () => {
+    stubEventSource();
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+    window.history.replaceState(null, "", "/r/not-a-repository-id/");
+    await act(async () => {
+      render(
+        <RepositorySession>
+          <App />
+        </RepositorySession>,
+      );
+    });
+    expect(screen.getByText("Invalid repository URL")).toBeVisible();
+    expect(screen.getByText("Open the repository URL printed by gitto.")).toBeVisible();
+    // Nothing is loaded and no stream is opened for a URL the server could not serve.
+    expect(screen.queryByRole("combobox", { name: "Branch" })).not.toBeInTheDocument();
+    expect(instances).toHaveLength(0);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it.each(["test", "demo"])("does not create a live lifecycle for a %s root page", async (mode) => {
     vi.stubEnv("MODE", mode);
     stubEventSource();

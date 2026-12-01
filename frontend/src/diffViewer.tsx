@@ -1,4 +1,4 @@
-import { useRef, useState, type CSSProperties } from "react";
+import { useMemo, useRef, useState, type CSSProperties } from "react";
 
 import { parseDiff, type DiffLine } from "./diffLines";
 import { formatBytes, MAX_PREVIEW_BYTES } from "./formatters";
@@ -95,17 +95,28 @@ function prepareDiff(view: DiffView, limit: number) {
   return { groups: prepared, highlighting, linesTruncated, totalLines };
 }
 
+type PreparedDiff = ReturnType<typeof prepareDiff>;
+
 export default function DiffViewer({ view }: { view: DiffView }) {
-  const identity = `${view.files[0]?.path ?? ""}\u0000${view.patch}`;
+  // Polling rebuilds the view object without changing its content, so identity and the
+  // cache key stay content-based. Both are memoized: concatenating the whole patch on
+  // every render would copy a 2 MiB patch twice per render.
+  const firstPath = view.files[0]?.path ?? "";
+  const identity = useMemo(() => `${firstPath}\u0000${view.patch}`, [firstPath, view.patch]);
   // A different diff starts at the first page again; polling rebuilds the view
   // object without changing its content, so it keeps what the reader expanded.
   const [expanded, setExpanded] = useState({ identity, limit: MAX_DIFF_LINES });
   if (expanded.identity !== identity) setExpanded({ identity, limit: MAX_DIFF_LINES });
   const limit = expanded.identity === identity ? expanded.limit : MAX_DIFF_LINES;
-  // Polling rebuilds the view object without changing its content; keying the
-  // cache on the inputs of prepareDiff skips re-parsing and re-highlighting.
-  const cache = useRef<{ key: string; prepared: ReturnType<typeof prepareDiff> } | null>(null);
-  const key = `${view.truncated}\u0000${identity}\u0000${limit}`;
+  // Keying the cache on the inputs of prepareDiff skips re-parsing and re-highlighting.
+  // Comparing one memoized tuple keeps the same hit condition as comparing a joined key.
+  const cache = useRef<{ key: readonly [boolean, string, number]; prepared: PreparedDiff } | null>(
+    null,
+  );
+  const key = useMemo(
+    () => [view.truncated, identity, limit] as const,
+    [view.truncated, identity, limit],
+  );
   if (!cache.current || cache.current.key !== key) {
     cache.current = { key, prepared: prepareDiff(view, limit) };
   }

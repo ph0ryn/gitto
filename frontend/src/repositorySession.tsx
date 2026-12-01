@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 
 import { ApiError, postApi, repositoryBasePath } from "./api";
+import { EmptyState } from "./emptyState";
 
 import type { ReactNode } from "react";
 
@@ -44,8 +45,20 @@ function wasClosed(key: string | null): boolean {
   }
 }
 
+/**
+ * Resolve the repository base path. A malformed `/r/<id>` URL is reported here instead of
+ * throwing during render, where a missing error boundary would leave a blank page.
+ */
+function readRepositoryBase(): { base: string | null; invalid: boolean } {
+  try {
+    return { base: repositoryBasePath(), invalid: false };
+  } catch {
+    return { base: null, invalid: true };
+  }
+}
+
 export default function RepositorySession({ children }: { children: ReactNode }) {
-  const base = repositoryBasePath();
+  const { base, invalid } = readRepositoryBase();
   // Explicitly removed IDs are never reused. Store no repository names, paths, or content.
   const closeKey = base ? `gitto:closed:${base.slice(3)}` : null;
   const [state, setState] = useState<SessionState>(() =>
@@ -153,6 +166,17 @@ export default function RepositorySession({ children }: { children: ReactNode })
         setClosing(false);
       }
     }
+  }
+
+  if (invalid) {
+    return (
+      <main className="app-state">
+        <EmptyState
+          title="Invalid repository URL"
+          detail="Open the repository URL printed by gitto."
+        />
+      </main>
+    );
   }
 
   if (!base) {

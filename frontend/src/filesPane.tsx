@@ -4,6 +4,11 @@ import { RepositoryCloseButton } from "./repositorySession";
 
 import type { Workspace } from "./useWorkspace";
 
+function revisionLabel(revision: string) {
+  // Only a hash reads as a commit; keep other revisions (tags, refs) verbatim.
+  return /^[0-9a-f]{7,40}$/.test(revision) ? `Commit ${revision.slice(0, 8)}` : revision;
+}
+
 export default function FilesPane({ workspace }: { workspace: Workspace }) {
   const {
     repo,
@@ -25,6 +30,16 @@ export default function FilesPane({ workspace }: { workspace: Workspace }) {
     selectedChange,
     viewLabel,
   } = workspace;
+  // A revision taken from the URL that matches no branch (a commit, tag, or other revision)
+  // needs its own option: without one the browser shows the first branch while the tree
+  // shows that revision.
+  const revisionOption =
+    selectedCommit === null &&
+    selectedBranchRevision !== "" &&
+    selectedBranchRevision !== "HEAD" &&
+    !repo?.branches.some((branch) => branch.revision === selectedBranchRevision)
+      ? selectedBranchRevision
+      : null;
   return (
     <aside className="files-column" aria-label="File tree">
       <div className="column-heading branch-heading">
@@ -56,6 +71,9 @@ export default function FilesPane({ workspace }: { workspace: Workspace }) {
         >
           {selectedCommit && (
             <option value={selectedCommit}>Commit {selectedCommit.slice(0, 8)}</option>
+          )}
+          {revisionOption && (
+            <option value={revisionOption}>{revisionLabel(revisionOption)}</option>
           )}
           {showHeadOption && <option value="HEAD">HEAD</option>}
           {repo?.branches.length
