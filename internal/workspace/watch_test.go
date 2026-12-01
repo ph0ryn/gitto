@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -508,6 +509,305 @@ func TestMonitorSkipsSymlinkedDirectories(t *testing.T) {
 	}
 }
 
+func TestMonitorPrunesIgnoredDirectory(t *testing.T) {
+	repo := newWorktreeFixture(t)
+	ignoredDir := filepath.Join(repo.root, "gen")
+	file := filepath.Join(ignoredDir, "nested", "file.txt")
+	empty := filepath.Join(repo.root, "empty")
+	if err := os.Mkdir(empty, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(repo.root, ".gitignore"), "gen/\nempty/\n")
+	git(t, repo.root, "add", ".gitignore")
+	git(t, repo.root, "commit", "-q", "-m", "ignore generated output")
+	writeFile(t, file, "one")
+
+	m := newTestMonitor(t)
+	target := repo.target()
+	updates, cancel, err := m.Subscribe(target)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer cancel()
+
+	// Git holds no tracked entry below the ignored directory, so it is left out
+	// of the recursive registration.
+	for _, watched := range watchedPaths(m) {
+		if within(watched, ignoredDir) || within(watched, empty) {
+			t.Fatalf("ignored directory is watched: %s", watched)
+		}
+	}
+
+	// Changes below the pruned directory are not reported.
+	writeFile(t, file, "two")
+	time.Sleep(4 * coalesceQuiet)
+	if got := m.Generation(target); got != 0 {
+		t.Fatalf("generation after write in an ignored directory = %d, want 0", got)
+	}
+
+	// The ancestors of the pruned directory stay watched.
+	writeFile(t, filepath.Join(repo.root, "notes.txt"), "outside")
+	if got := waitGeneration(t, updates, 1); got != 1 {
+		t.Fatalf("generation after write beside an ignored directory = %d, want 1", got)
+	}
+}
+
+func TestLinkedWorktreeAppliesSharedConfigChange(t *testing.T) {
+	main, linked := newLinkedWorktreeFixture(t)
+	dir := filepath.Join(linked.root, "ignored")
+	writeFile(t, filepath.Join(dir, "file"), "ignored after config changes")
+	excludes := filepath.Join(t.TempDir(), "excludes")
+	writeFile(t, excludes, "ignored/\n")
+	m := newTestMonitor(t)
+	updates, cancel, err := m.Subscribe(linked.target())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	if !slices.Contains(watchedPaths(m), dir) {
+		t.Fatal("expected directory to be watched before changing shared config")
+	}
+	git(t, main.root, "config", "core.excludesFile", excludes)
+	waitGeneration(t, updates, 1)
+	if slices.Contains(watchedPaths(m), dir) {
+		t.Fatal("linked worktree kept watching a directory ignored by shared config")
+	}
+}
+
+func TestMonitorAppliesChangedExcludeFile(t *testing.T) {
+	repo := newWorktreeFixture(t)
+	dir := filepath.Join(repo.root, "out")
+	file := filepath.Join(dir, "file.txt")
+	writeFile(t, file, "one")
+
+	m := newTestMonitor(t)
+	target := repo.target()
+	updates, cancel, err := m.Subscribe(target)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer cancel()
+	if watched := watchedPaths(m); !slices.Contains(watched, dir) {
+		t.Fatalf("directory is not watched before the rule change: %v", watched)
+	}
+
+	// The shared exclude file is an ignore rule of the worktree.
+	writeFile(t, filepath.Join(repo.commonDir, "info", "exclude"), "out/\n")
+	if got := waitGeneration(t, updates, 1); got != 1 {
+		t.Fatalf("generation after the exclude change = %d, want 1", got)
+	}
+	time.Sleep(4 * coalesceQuiet)
+	settled := m.Generation(target)
+	for _, watched := range watchedPaths(m) {
+		if within(watched, dir) {
+			t.Fatalf("directory is watched after the exclude change: %s", watched)
+		}
+	}
+
+	// Changes below the newly ignored directory are not reported.
+	writeFile(t, file, "two")
+	time.Sleep(4 * coalesceQuiet)
+	if got := m.Generation(target); got != settled {
+		t.Fatalf("generation after write in the excluded directory = %d, want %d", got, settled)
+	}
+}
+
+func TestMonitorWatchesForceAddedDescendant(t *testing.T) {
+	repo := newWorktreeFixture(t)
+	dir := filepath.Join(repo.root, "cache")
+	file := filepath.Join(dir, "keep.txt")
+	writeFile(t, filepath.Join(repo.root, ".gitignore"), "cache/\n")
+	writeFile(t, file, "one")
+	git(t, repo.root, "add", ".gitignore")
+	git(t, repo.root, "add", "-f", "cache/keep.txt")
+	git(t, repo.root, "commit", "-q", "-m", "track ignored output")
+
+	m := newTestMonitor(t)
+	target := repo.target()
+	updates, cancel, err := m.Subscribe(target)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer cancel()
+
+	// Git lists no prune point above the force-added file, so the directory is
+	// still watched.
+	if watched := watchedPaths(m); !slices.Contains(watched, dir) {
+		t.Fatalf("force-added directory is not watched: %v", watched)
+	}
+	writeFile(t, file, "two")
+	if got := waitGeneration(t, updates, 1); got != 1 {
+		t.Fatalf("generation after write below a force-added file = %d, want 1", got)
+	}
+}
+
+func TestMonitorPrunesNewlyCreatedIgnoredDirectory(t *testing.T) {
+	repo := newWorktreeFixture(t)
+	writeFile(t, filepath.Join(repo.root, ".gitignore"), "build/\n")
+	git(t, repo.root, "add", ".gitignore")
+	git(t, repo.root, "commit", "-q", "-m", "ignore build output")
+
+	m := newTestMonitor(t)
+	target := repo.target()
+	updates, cancel, err := m.Subscribe(target)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer cancel()
+
+	// A directory that appears is tested against the rules that are in force.
+	dir := filepath.Join(repo.root, "build")
+	file := filepath.Join(dir, "sub", "file.txt")
+	writeFile(t, file, "one")
+	if got := waitGeneration(t, updates, 1); got != 1 {
+		t.Fatalf("generation after creating an ignored directory = %d, want 1", got)
+	}
+	time.Sleep(4 * coalesceQuiet)
+	settled := m.Generation(target)
+	for _, watched := range watchedPaths(m) {
+		if within(watched, dir) {
+			t.Fatalf("newly created ignored directory is watched: %s", watched)
+		}
+	}
+
+	// Its contents no longer reach the monitor.
+	writeFile(t, file, "two")
+	time.Sleep(4 * coalesceQuiet)
+	if got := m.Generation(target); got != settled {
+		t.Fatalf("generation after write in the ignored directory = %d, want %d", got, settled)
+	}
+}
+
+func TestMonitorAppliesChangedIgnoreRule(t *testing.T) {
+	repo := newWorktreeFixture(t)
+	rule := filepath.Join(repo.root, ".gitignore")
+	dir := filepath.Join(repo.root, "out")
+	file := filepath.Join(dir, "sub", "file.txt")
+	writeFile(t, rule, "out/\n")
+	git(t, repo.root, "add", ".gitignore")
+	git(t, repo.root, "commit", "-q", "-m", "ignore output")
+	writeFile(t, file, "one")
+
+	m := newTestMonitor(t)
+	target := repo.target()
+	updates, cancel, err := m.Subscribe(target)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer cancel()
+	for _, watched := range watchedPaths(m) {
+		if within(watched, dir) {
+			t.Fatalf("ignored directory is watched: %s", watched)
+		}
+	}
+
+	// Removing the rule makes the directory visible and watched again.
+	atomicWrite(t, rule, "")
+	if got := waitGeneration(t, updates, 1); got != 1 {
+		t.Fatalf("generation after the rule change = %d, want 1", got)
+	}
+	time.Sleep(4 * coalesceQuiet)
+	settled := m.Generation(target)
+	if watched := watchedPaths(m); !slices.Contains(watched, filepath.Join(dir, "sub")) {
+		t.Fatalf("directory is not watched after the rule was removed: %v", watched)
+	}
+
+	// Changes below it are reported again.
+	writeFile(t, file, "two")
+	if got := waitGeneration(t, updates, settled+1); got < settled+1 {
+		t.Fatalf("generation after write in the visible directory = %d, want at least %d", got, settled+1)
+	}
+}
+
+func TestMonitorBlocksAttributionBelowPrunedDirectory(t *testing.T) {
+	outer := newWorktreeFixture(t)
+	writeFile(t, filepath.Join(outer.root, ".gitignore"), "gen/\n")
+	git(t, outer.root, "add", ".gitignore")
+	git(t, outer.root, "commit", "-q", "-m", "ignore generated output")
+
+	nestedRoot := filepath.Join(outer.root, "gen")
+	if err := os.Mkdir(nestedRoot, 0o755); err != nil {
+		t.Fatalf("create ignored directory: %v", err)
+	}
+	git(t, nestedRoot, "init", "-q", "-b", "main")
+	git(t, nestedRoot, "commit", "-q", "--allow-empty", "-m", "init")
+	file := filepath.Join(nestedRoot, "file.txt")
+	writeFile(t, file, "one")
+	nested := loadFixture(t, outer.base, nestedRoot, false)
+
+	m := newTestMonitor(t)
+	_, cancelOuter, err := m.Subscribe(outer.target())
+	if err != nil {
+		t.Fatalf("Subscribe outer: %v", err)
+	}
+	defer cancelOuter()
+	nestedUpdates, cancelNested, err := m.Subscribe(nested.target())
+	if err != nil {
+		t.Fatalf("Subscribe nested: %v", err)
+	}
+	defer cancelNested()
+
+	// The nested repository registers the directory the outer one prunes.
+	if watched := watchedPaths(m); !slices.Contains(watched, nestedRoot) {
+		t.Fatalf("nested repository does not watch %s: %v", nestedRoot, watched)
+	}
+
+	// The change reaches the nested view only.
+	writeFile(t, file, "two")
+	if got := waitGeneration(t, nestedUpdates, 1); got != 1 {
+		t.Fatalf("nested generation after write = %d, want 1", got)
+	}
+	time.Sleep(4 * coalesceQuiet)
+	if got := m.Generation(outer.target()); got != 0 {
+		t.Fatalf("outer generation after write below a pruned directory = %d, want 0", got)
+	}
+}
+
+func TestMonitorResolvesIgnoreSetOnlyWhenNeeded(t *testing.T) {
+	repo := newWorktreeFixture(t)
+	nested := filepath.Join(repo.root, "existing", "nested")
+	writeFile(t, filepath.Join(nested, "file.txt"), "one")
+
+	m := newTestMonitor(t)
+	target := repo.target()
+	updates, cancel, err := m.Subscribe(target)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer cancel()
+	if got := readIgnoreCount(m); got != 1 {
+		t.Fatalf("ignore snapshots after Subscribe = %d, want 1", got)
+	}
+
+	// Ordinary edits of watched files do not run Git.
+	atomicWrite(t, filepath.Join(repo.root, "notes.txt"), "second")
+	waitGeneration(t, updates, 1)
+	writeFile(t, filepath.Join(nested, "file.txt"), "two")
+	waitGeneration(t, updates, 2)
+	time.Sleep(4 * coalesceQuiet)
+	if got := readIgnoreCount(m); got != 1 {
+		t.Fatalf("ignore snapshots after ordinary edits = %d, want 1", got)
+	}
+
+	// A directory that appears can be a new prune point.
+	if err := os.Mkdir(filepath.Join(repo.root, "fresh"), 0o755); err != nil {
+		t.Fatalf("create directory: %v", err)
+	}
+	waitGeneration(t, updates, 3)
+	time.Sleep(4 * coalesceQuiet)
+	if got := readIgnoreCount(m); got != 2 {
+		t.Fatalf("ignore snapshots after a directory appeared = %d, want 2", got)
+	}
+
+	// An overflow rescan reads the rules again because events were lost.
+	m.handleError(fsnotify.ErrEventOverflow)
+	waitGeneration(t, updates, 4)
+	time.Sleep(4 * coalesceQuiet)
+	if got := readIgnoreCount(m); got != 3 {
+		t.Fatalf("ignore snapshots after a rescan = %d, want 3", got)
+	}
+}
+
 func TestMonitorClose(t *testing.T) {
 	repo := newWorktreeFixture(t)
 	target := repo.target()
@@ -550,6 +850,11 @@ func TestSubscribeValidatesTarget(t *testing.T) {
 
 func newTestMonitor(t *testing.T) *Monitor {
 	t.Helper()
+	// The monitor runs Git itself to take the ignore snapshot, so the test's Git
+	// configuration has to apply to that process too: a user-global exclude file
+	// would otherwise decide what the fixture ignores.
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
 	m, err := NewMonitor()
 	if err != nil {
 		t.Fatalf("NewMonitor: %v", err)
@@ -707,6 +1012,24 @@ func waitUpdate(t *testing.T, updates <-chan Update, want uint64) Update {
 			t.Fatalf("timed out waiting for generation %d", want)
 		}
 	}
+}
+
+// writeFile writes content to path and creates its parent directories.
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("create directory for %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+// readIgnoreCount reports how often the monitor took an ignore snapshot.
+func readIgnoreCount(m *Monitor) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ignoreReads
 }
 
 // watchedPaths reports the current watch paths; it is only used to check the

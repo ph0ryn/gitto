@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	"github.com/ph0ryn/gitto/internal/gitread"
 )
 
 const (
@@ -19,6 +21,9 @@ const (
 	// coalesceMax bounds how long a continuous stream of events delays an
 	// update.
 	coalesceMax = 500 * time.Millisecond
+	// ignoreTimeout bounds the Git read that takes the ignore snapshot, so a
+	// stalled Git cannot hold the monitor or a subscription indefinitely.
+	ignoreTimeout = 5 * time.Second
 )
 
 // WatchTarget identifies one repository view to watch. Root is the worktree
@@ -59,15 +64,17 @@ type Monitor struct {
 	first       time.Time               // first event of the current batch
 	timer       *time.Timer
 	done        sync.WaitGroup
+	ignoreReads int // ignore snapshots taken; tests use it to bound Git reads
 }
 
 // targetState is one watched target. It exists while at least one subscription
 // refers to it.
 type targetState struct {
-	spec  WatchTarget
-	key   string
-	paths map[string]struct{} // watch paths this target registered
-	subs  map[*subscriber]struct{}
+	spec    WatchTarget
+	key     string
+	paths   map[string]struct{} // watch paths this target registered
+	ignored map[string]struct{} // absolute directories left out of the recursion
+	subs    map[*subscriber]struct{}
 }
 
 type subscriber struct {
@@ -123,6 +130,11 @@ func (m *Monitor) Subscribe(target WatchTarget) (<-chan Update, func(), error) {
 			key:   key,
 			paths: map[string]struct{}{},
 			subs:  map[*subscriber]struct{}{},
+		}
+		// The prune set has to be known before the tree is walked, so the
+		// first subscription of a target reads it once here.
+		if _, err := m.readIgnoreLocked(t); err != nil {
+			return nil, nil, fmt.Errorf("workspace: watch %s: %w", spec.Root, err)
 		}
 		if err := m.registerLocked(t); err != nil {
 			m.releaseTargetLocked(t)
@@ -289,6 +301,23 @@ func (m *Monitor) flush() {
 		m.rescanLocked(errs)
 	} else {
 		affected = m.attributeLocked(batch)
+		// A directory that appeared or a file that holds ignore rules can
+		// change which directories Git ignores, so the snapshot is re-read
+		// before the registrations follow the batch.
+		created := createdDirs(batch)
+		for _, t := range affected {
+			if !t.rereadsIgnore(batch, created) {
+				continue
+			}
+			changed, err := m.readIgnoreLocked(t)
+			if err != nil {
+				recordErr(errs, t.key, err)
+				continue
+			}
+			if changed {
+				m.rewatchLocked(t, errs)
+			}
+		}
 		for path, op := range batch {
 			// fsnotify drops the watch of a removed or renamed directory
 			// itself; the bookkeeping follows here so that a directory
@@ -320,9 +349,71 @@ func (m *Monitor) rescanLocked(errs map[string]error) {
 		m.releaseTargetLocked(m.targets[key])
 	}
 	for _, key := range keys {
-		if err := m.registerLocked(m.targets[key]); err != nil {
+		t := m.targets[key]
+		// Lost events can also mean that the ignore rules changed unobserved.
+		if _, err := m.readIgnoreLocked(t); err != nil {
 			recordErr(errs, key, err)
 		}
+		m.rewatchLocked(t, errs)
+	}
+}
+
+// readIgnoreLocked replaces the ignore snapshot of t with the directories Git
+// ignores now and reports whether the set changed. A repository without a
+// worktree has nothing to prune. The Git read is bounded by ignoreTimeout and a
+// failure keeps the previous snapshot, so the caller decides how to report it.
+func (m *Monitor) readIgnoreLocked(t *targetState) (bool, error) {
+	if t.spec.Bare {
+		return false, nil
+	}
+	m.ignoreReads++
+	ctx, cancel := context.WithTimeout(context.Background(), ignoreTimeout)
+	defer cancel()
+	dirs, err := gitread.Repository{
+		Root:      t.spec.Root,
+		GitDir:    t.spec.GitDir,
+		CommonDir: t.spec.CommonDir,
+	}.IgnoredDirectories(ctx)
+	if err != nil {
+		return false, fmt.Errorf("workspace: resolve ignored directories for %s: %w", t.spec.Root, err)
+	}
+	ignored := make(map[string]struct{}, len(dirs))
+	for _, dir := range dirs {
+		path, err := ignoredPath(t.spec.Root, dir)
+		if err != nil {
+			return false, err
+		}
+		ignored[path] = struct{}{}
+	}
+	changed := len(ignored) != len(t.ignored)
+	if !changed {
+		for path := range ignored {
+			if _, ok := t.ignored[path]; !ok {
+				changed = true
+				break
+			}
+		}
+	}
+	t.ignored = ignored
+	return changed, nil
+}
+
+// ignoredPath resolves a slash-separated prune path from Git below root.
+func ignoredPath(root, dir string) (string, error) {
+	path := filepath.Join(root, filepath.FromSlash(dir))
+	if path == root || !within(path, root) {
+		return "", fmt.Errorf("workspace: ignored directory %q is outside the worktree %s", dir, root)
+	}
+	return path, nil
+}
+
+// rewatchLocked releases the registrations of t and registers its scope again.
+// A changed ignore snapshot changes which directories the recursive walk
+// enters, so the tree is rebuilt from the file system.
+func (m *Monitor) rewatchLocked(t *targetState, errs map[string]error) {
+	m.releaseTargetLocked(t)
+	if err := m.registerLocked(t); err != nil {
+		recordErr(errs, t.key, err)
 	}
 }
 
@@ -359,6 +450,22 @@ func recordErr(errs map[string]error, key string, err error) {
 		return
 	}
 	errs[key] = err
+}
+
+// createdDirs lists the directories that appeared in the batch. A directory
+// moved into the worktree arrives as a creation too, and either can match an
+// ignore rule that was already in force.
+func createdDirs(batch map[string]fsnotify.Op) []string {
+	var dirs []string
+	for path, op := range batch {
+		if op&fsnotify.Create == 0 {
+			continue
+		}
+		if info, err := os.Stat(path); err == nil && info.IsDir() {
+			dirs = append(dirs, path)
+		}
+	}
+	return dirs
 }
 
 // syncLocked keeps registrations in step with path: a directory that appeared
@@ -441,9 +548,9 @@ func (m *Monitor) publishLocked(t *targetState, generation uint64, err error) {
 }
 
 // registerLocked adds the watch paths of a target. The worktree root, the
-// worktree-local refs, and the shared refs are watched recursively; the git
-// directories themselves are watched so that atomic replacement of HEAD, the
-// index, and packed-refs is seen.
+// worktree-local refs, the shared refs and the shared info directory are watched
+// recursively; the git directories themselves are watched so that atomic
+// replacement of HEAD, the index, and packed-refs is seen.
 func (m *Monitor) registerLocked(t *targetState) error {
 	var errs []error
 	for _, entry := range t.scope() {
@@ -472,6 +579,12 @@ func (m *Monitor) addTreeLocked(t *targetState, dir string) error {
 		}
 		if !entry.IsDir() {
 			return nil
+		}
+		// An ignored directory is left out even when it is the root of this
+		// walk, which is how a directory created below the worktree root is
+		// tested against the current ignore snapshot.
+		if t.pruned(path) {
+			return fs.SkipDir
 		}
 		if path != dir && t.skipTree(path) {
 			return fs.SkipDir
@@ -534,9 +647,9 @@ type scopeEntry struct {
 }
 
 // scope lists the paths a target watches. The worktree root, the
-// worktree-local refs, and the shared refs are watched recursively; the git
-// directories themselves are watched so that atomic replacement of HEAD, the
-// index, and packed-refs is seen.
+// worktree-local refs, the shared refs and the shared info directory are watched
+// recursively; the git directories themselves are watched so that atomic
+// replacement of HEAD, the index, and packed-refs is seen.
 func (t *targetState) scope() []scopeEntry {
 	if t.spec.Bare {
 		return []scopeEntry{{path: t.spec.Root, tree: true}}
@@ -550,6 +663,9 @@ func (t *targetState) scope() []scopeEntry {
 		// again.
 		{path: filepath.Join(t.spec.GitDir, "refs"), tree: true},
 		{path: filepath.Join(t.spec.CommonDir, "refs"), tree: true},
+		// The shared exclude file is an ignore rule of the worktree, and the
+		// info directory may not exist until it is written.
+		{path: filepath.Join(t.spec.CommonDir, "info"), tree: true},
 	}
 }
 
@@ -566,7 +682,10 @@ func (t *targetState) watches(path string) bool {
 	if within(path, filepath.Join(t.spec.CommonDir, "refs")) {
 		return true
 	}
-	if path == filepath.Join(t.spec.CommonDir, "packed-refs") {
+	if within(path, filepath.Join(t.spec.CommonDir, "info")) {
+		return true
+	}
+	if path == filepath.Join(t.spec.CommonDir, "packed-refs") || path == filepath.Join(t.spec.CommonDir, "config") {
 		return true
 	}
 	// Another worktree's git directory can live inside the worktree root; it
@@ -581,7 +700,12 @@ func (t *targetState) watches(path string) bool {
 	if err != nil {
 		return false
 	}
-	return !hasGitComponent(rel)
+	if hasGitComponent(rel) {
+		return false
+	}
+	// A path below a pruned directory is not caused by this target, even when
+	// another target registers that directory for its own view.
+	return !t.pruned(path)
 }
 
 // scans reports whether path is a directory whose descendants the target
@@ -590,7 +714,8 @@ func (t *targetState) scans(path string) bool {
 	if t.spec.Bare {
 		return within(path, t.spec.Root) && !within(path, filepath.Join(t.spec.Root, "objects"))
 	}
-	if within(path, filepath.Join(t.spec.GitDir, "refs")) || within(path, filepath.Join(t.spec.CommonDir, "refs")) {
+	if within(path, filepath.Join(t.spec.GitDir, "refs")) || within(path, filepath.Join(t.spec.CommonDir, "refs")) ||
+		within(path, filepath.Join(t.spec.CommonDir, "info")) {
 		return true
 	}
 	if within(path, t.spec.GitDir) || within(path, t.spec.CommonDir) {
@@ -610,6 +735,63 @@ func (t *targetState) skipTree(path string) bool {
 		return true
 	}
 	return t.spec.Bare && path == filepath.Join(t.spec.Root, "objects")
+}
+
+// pruned reports whether path lies in a directory Git ignores for the target
+// and whose contents it therefore leaves out of the recursive registration.
+func (t *targetState) pruned(path string) bool {
+	for p := path; within(p, t.spec.Root); p = filepath.Dir(p) {
+		if _, ok := t.ignored[p]; ok {
+			return true
+		}
+		if p == t.spec.Root {
+			return false
+		}
+	}
+	return false
+}
+
+// rereadsIgnore reports whether the batch can change the set of directories Git
+// ignores for the target. An ordinary edit of a watched file cannot: only a
+// file that holds ignore rules, the index, HEAD or a configuration file changes
+// the rules, and only a directory that appeared can become a new prune point.
+// A metadata-only change is no rule change: reading the index updates its
+// access time, and treating that as a rule change would make the Git read renew
+// itself.
+func (t *targetState) rereadsIgnore(batch map[string]fsnotify.Op, created []string) bool {
+	if t.spec.Bare {
+		return false
+	}
+	for path, op := range batch {
+		if op != fsnotify.Chmod && t.rules(path) {
+			return true
+		}
+	}
+	for _, dir := range created {
+		if within(dir, t.spec.Root) && !within(dir, t.spec.GitDir) && !within(dir, t.spec.CommonDir) {
+			return true
+		}
+	}
+	return false
+}
+
+// rules reports whether path holds an ignore rule the target depends on, or is
+// the index, HEAD or configuration that applies the rules to this checkout.
+func (t *targetState) rules(path string) bool {
+	if within(path, t.spec.Root) && !within(path, t.spec.GitDir) && !within(path, t.spec.CommonDir) &&
+		filepath.Base(path) == ".gitignore" {
+		return true
+	}
+	switch path {
+	case filepath.Join(t.spec.GitDir, "index"),
+		filepath.Join(t.spec.GitDir, "HEAD"),
+		filepath.Join(t.spec.GitDir, "config"),
+		filepath.Join(t.spec.GitDir, "config.worktree"),
+		filepath.Join(t.spec.CommonDir, "config"),
+		filepath.Join(t.spec.CommonDir, "info", "exclude"):
+		return true
+	}
+	return false
 }
 
 // send hands the update to the subscriber without blocking the monitor. A full
