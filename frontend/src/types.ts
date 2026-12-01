@@ -43,6 +43,17 @@ export type DiffHunk = {
 };
 export type FileDiff = DiffFile & { hunks: DiffHunk[] };
 export type DiffView = { files: FileDiff[]; truncated: boolean };
+
+/** Hunk as sent by the server: its lines live in one tagged body string. */
+export type WireDiffHunk = {
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  body: string;
+};
+export type WireFileDiff = DiffFile & { hunks: WireDiffHunk[] };
+export type WireDiffView = { files: WireFileDiff[]; truncated: boolean };
 export type ChangeSource = "staged" | "unstaged" | "untracked" | "commit";
 export type ChangeEntry = {
   path: string;

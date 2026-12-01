@@ -1,5 +1,6 @@
 import packageJson from "../package.json";
 import { lineChanges } from "./diffLines";
+import { encodeDiffView } from "./diffWire";
 
 import type { SearchResult } from "./searchResults";
 import type {
@@ -350,7 +351,7 @@ export const demoFetch: typeof fetch = async (input, init) => {
     if (query.get("statsOnly") === "true") {
       for (const file of view.files) file.hunks = [];
     }
-    return Response.json(view);
+    return Response.json(encodeDiffView(view));
   }
   const selected =
     source === "worktree"

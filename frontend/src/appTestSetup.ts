@@ -2,6 +2,7 @@ import { cleanup } from "@testing-library/react";
 import { afterEach, vi } from "vite-plus/test";
 
 import { lineChanges } from "./diffLines";
+import { encodeDiffView } from "./diffWire";
 
 import type { DiffHunk, DiffLineKind, DiffView, FileDiff, TreeEntry } from "./types";
 
@@ -82,13 +83,18 @@ export function response(data: unknown, statusCode = 200) {
   }) as Promise<Response>;
 }
 
+/** Diff response in the wire shape the API client decodes. */
+export function diffResponse(view: DiffView) {
+  return response(encodeDiffView(view));
+}
+
 export function installFetch(
   options: {
     repoData?: typeof repo;
     commitData?: typeof commits;
     statusData?: TestStatus;
-    diffData?: unknown;
-    commitStats?: unknown;
+    diffData?: DiffView;
+    commitStats?: DiffView;
     diffPromise?: Promise<unknown>;
     fileContent?: string;
     fileViewData?: unknown;
@@ -202,28 +208,30 @@ export function installFetch(
         const query = new URL(url, "http://localhost").searchParams;
         if (query.get("statsOnly") === "true") {
           const source = query.get("source");
-          if (source === "commit") return response(options.commitStats ?? diffData);
+          if (source === "commit") return response(encodeDiffView(options.commitStats ?? diffData));
           const entries =
             source === "staged"
               ? statusData.staged
               : source === "untracked"
                 ? statusData.untracked
                 : [...statusData.unstaged, ...statusData.conflicts];
-          return response({
-            truncated: false,
-            files: entries.map((entry) => ({
-              ...entry,
-              additions: 1,
-              deletions: 1,
-              binary: false,
-              tooLarge: false,
-              hunks: [],
-              ...options.stats?.[`${source}:${entry.path}`],
-            })),
-          });
+          return response(
+            encodeDiffView({
+              truncated: false,
+              files: entries.map((entry) => ({
+                ...entry,
+                additions: 1,
+                deletions: 1,
+                binary: false,
+                tooLarge: false,
+                hunks: [],
+                ...options.stats?.[`${source}:${entry.path}`],
+              })),
+            }),
+          );
         }
         if (options.diffPromise) await options.diffPromise;
-        return response(diffData);
+        return response(encodeDiffView(diffData));
       }
       throw new Error(`unexpected request: ${url}`);
     });

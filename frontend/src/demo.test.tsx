@@ -5,9 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import App from "./app";
 import { demoFetch } from "./demo";
+import { decodeDiffView } from "./diffWire";
 
 import type { SearchResult } from "./searchResults";
-import type { DiffView, TreeEntry } from "./types";
+import type { DiffView, TreeEntry, WireDiffView } from "./types";
 
 beforeEach(() => {
   vi.stubGlobal("fetch", demoFetch);
@@ -121,8 +122,10 @@ describe("Demo API consistency", () => {
           }>
         >
       >("/api/status");
-      const view = await read<DiffView>(`/api/diff?source=${source}`);
-      const stats = await read<DiffView>(`/api/diff?source=${source}&statsOnly=true`);
+      const view = decodeDiffView(await read<WireDiffView>(`/api/diff?source=${source}`));
+      const stats = decodeDiffView(
+        await read<WireDiffView>(`/api/diff?source=${source}&statsOnly=true`),
+      );
       expect(stats).toEqual({
         ...view,
         files: view.files.map((file) => ({ ...file, hunks: [] })),
@@ -143,7 +146,9 @@ describe("Demo API consistency", () => {
       );
       for (const file of view.files) {
         const path = encodeURIComponent(file.path);
-        const single = await read<DiffView>(`/api/diff?source=${source}&path=${path}`);
+        const single = decodeDiffView(
+          await read<WireDiffView>(`/api/diff?source=${source}&path=${path}`),
+        );
         expect(single.files).toEqual([file]);
         const lines = file.hunks.flatMap((hunk) => hunk.lines);
         expect(lines.filter((line) => line.kind === "added")).toHaveLength(file.additions);

@@ -6,6 +6,7 @@ import { describe, expect, it } from "vite-plus/test";
 import App from "./app";
 import {
   diffFile,
+  diffResponse,
   hunk,
   installFetch,
   registerCleanup,
@@ -84,32 +85,30 @@ describe("App preview", () => {
 
       await act(async () => {
         resolvePreview(
-          await response(
-            next === "file"
-              ? {
-                  entry: { name: "next.ts", path: "next.ts", kind: "blob", size: 5 },
-                  path: "next.ts",
-                  kind: "text",
-                  content: "next\n",
-                  size: 5,
-                  removed: false,
-                  changes: [],
-                  changesTruncated: false,
-                }
-              : {
-                  files: [
-                    diffFile("next.ts", {
-                      hunks: [
-                        hunk(1, 1, [
-                          ["deleted", "old"],
-                          ["added", "next"],
-                        ]),
-                      ],
-                    }),
-                  ],
-                  truncated: false,
-                },
-          ),
+          next === "file"
+            ? await response({
+                entry: { name: "next.ts", path: "next.ts", kind: "blob", size: 5 },
+                path: "next.ts",
+                kind: "text",
+                content: "next\n",
+                size: 5,
+                removed: false,
+                changes: [],
+                changesTruncated: false,
+              })
+            : await diffResponse({
+                files: [
+                  diffFile("next.ts", {
+                    hunks: [
+                      hunk(1, 1, [
+                        ["deleted", "old"],
+                        ["added", "next"],
+                      ]),
+                    ],
+                  }),
+                ],
+                truncated: false,
+              }),
         );
       });
       expect(
@@ -215,35 +214,32 @@ describe("App preview", () => {
       expect(signal?.aborted).toBe(true);
       await act(async () => {
         resolvePreview(
-          await response(
-            fails
-              ? { error: "Obsolete failure" }
-              : first === "file"
-                ? {
-                    entry: { name: "next.ts", path: "next.ts", kind: "blob", size: 9 },
-                    path: "next.ts",
-                    kind: "text",
-                    content: "obsolete\n",
-                    size: 9,
-                    removed: false,
-                    changes: [],
-                    changesTruncated: false,
-                  }
-                : {
-                    files: [
-                      diffFile("next.ts", {
-                        hunks: [
-                          hunk(1, 1, [
-                            ["deleted", "old"],
-                            ["added", "obsolete"],
-                          ]),
-                        ],
-                      }),
-                    ],
-                    truncated: false,
-                  },
-            fails ? 500 : 200,
-          ),
+          fails
+            ? await response({ error: "Obsolete failure" }, 500)
+            : first === "file"
+              ? await response({
+                  entry: { name: "next.ts", path: "next.ts", kind: "blob", size: 9 },
+                  path: "next.ts",
+                  kind: "text",
+                  content: "obsolete\n",
+                  size: 9,
+                  removed: false,
+                  changes: [],
+                  changesTruncated: false,
+                })
+              : await diffResponse({
+                  files: [
+                    diffFile("next.ts", {
+                      hunks: [
+                        hunk(1, 1, [
+                          ["deleted", "old"],
+                          ["added", "obsolete"],
+                        ]),
+                      ],
+                    }),
+                  ],
+                  truncated: false,
+                }),
         );
       });
 

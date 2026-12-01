@@ -9,6 +9,7 @@ import {
   EMPTY_STATUS,
   isHeadRevision,
   loadCommitView,
+  loadDiff,
   loadFileView,
   loadStatus,
   localFilePaths,
@@ -198,7 +199,7 @@ export function useWorkspace() {
         diff =
           diffPath === undefined && commitView
             ? commitView.diff
-            : await api<DiffView>(
+            : await loadDiff(
                 `/api/diff?source=${source}&revision=${encodeURIComponent(requestRevision)}&path=${encodeURIComponent(diffPath!)}`,
                 signal,
               );
@@ -332,7 +333,7 @@ export function useWorkspace() {
           setFileEntry(data.entry);
         } else if (selectedChange && selectedPath) {
           const source = selectedChange.slice(0, selectedChange.indexOf(":"));
-          const data = await api<DiffView>(
+          const data = await loadDiff(
             `/api/diff?source=${source}&revision=${encodeURIComponent(revision)}&path=${encodeURIComponent(selectedPath)}`,
             signal,
           );
@@ -507,7 +508,7 @@ export function useWorkspace() {
   async function openChange(source: ChangeSource, entry: StatusEntry) {
     const signal = startPreview();
     try {
-      const data = await api<DiffView>(
+      const data = await loadDiff(
         `/api/diff?source=${source}&revision=${encodeURIComponent(revision)}&path=${encodeURIComponent(entry.path)}`,
         signal,
       );

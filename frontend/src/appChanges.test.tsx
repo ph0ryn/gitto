@@ -212,6 +212,7 @@ describe("App changes", () => {
         deletions: 2,
         binary: false,
         tooLarge: false,
+        hunks: [],
       },
       {
         path: "history/deleted.ts",
@@ -221,6 +222,7 @@ describe("App changes", () => {
         deletions: 7,
         binary: false,
         tooLarge: false,
+        hunks: [],
       },
     ];
     const fetchMock = installFetch({

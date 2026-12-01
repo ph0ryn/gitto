@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 
 pub const MAX_CONTENT: usize = 2 * 1024 * 1024;
 pub const MAX_SEARCH_MATCHES: usize = 200;
@@ -180,8 +180,11 @@ impl FileDiff {
 }
 
 /// One `@@ -old_start,old_lines +new_start,new_lines @@` range and its lines.
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+///
+/// The wire form keeps the range metadata and encodes the lines as one tagged
+/// body string (`" kept\n-old\n+new\n\\"`) instead of a JSON object per line;
+/// the typed lines stay available in Rust for daemon-side file views.
+#[derive(Clone)]
 pub struct DiffHunk {
     pub old_start: usize,
     pub old_lines: usize,
@@ -190,21 +193,63 @@ pub struct DiffHunk {
     pub lines: Vec<DiffLine>,
 }
 
+impl Serialize for DiffHunk {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut hunk = serializer.serialize_struct("DiffHunk", 5)?;
+        hunk.serialize_field("oldStart", &self.old_start)?;
+        hunk.serialize_field("oldLines", &self.old_lines)?;
+        hunk.serialize_field("newStart", &self.new_start)?;
+        hunk.serialize_field("newLines", &self.new_lines)?;
+        hunk.serialize_field("body", &HunkBody(&self.lines))?;
+        hunk.end()
+    }
+}
+
+/// Tagged hunk body: every line starts with its kind tag and lines are joined
+/// by a newline. Text keeps its own prefix characters and any trailing `\r`.
+struct HunkBody<'a>(&'a [DiffLine]);
+
+impl Serialize for HunkBody<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut body = String::new();
+        for (index, line) in self.0.iter().enumerate() {
+            if index > 0 {
+                body.push('\n');
+            }
+            body.push(line.kind.tag());
+            if line.kind != DiffLineKind::NoNewline {
+                body.push_str(&line.text);
+            }
+        }
+        serializer.serialize_str(&body)
+    }
+}
+
 /// One hunk line without its patch prefix or trailing newline.
-#[derive(Clone, Serialize)]
+#[derive(Clone)]
 pub struct DiffLine {
     pub kind: DiffLineKind,
     pub text: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DiffLineKind {
     Context,
     Added,
     Deleted,
     /// `\ No newline at end of file` after the previous line.
     NoNewline,
+}
+
+impl DiffLineKind {
+    fn tag(self) -> char {
+        match self {
+            Self::Context => ' ',
+            Self::Added => '+',
+            Self::Deleted => '-',
+            Self::NoNewline => '\\',
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -300,4 +345,68 @@ fn page_size() -> usize {
 
 fn commit_source() -> FileSource {
     FileSource::Commit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(kind: DiffLineKind, text: &str) -> DiffLine {
+        DiffLine {
+            kind,
+            text: text.to_owned(),
+        }
+    }
+
+    fn hunk(lines: Vec<DiffLine>) -> DiffHunk {
+        let old_lines = lines
+            .iter()
+            .filter(|line| matches!(line.kind, DiffLineKind::Context | DiffLineKind::Deleted))
+            .count();
+        let new_lines = lines
+            .iter()
+            .filter(|line| matches!(line.kind, DiffLineKind::Context | DiffLineKind::Added))
+            .count();
+        DiffHunk {
+            old_start: 1,
+            old_lines,
+            new_start: 1,
+            new_lines,
+            lines,
+        }
+    }
+
+    #[test]
+    fn hunk_wire_form_keeps_metadata_and_encodes_a_tagged_body() {
+        let value = serde_json::to_value(hunk(vec![
+            line(DiffLineKind::Context, " kept"),
+            line(DiffLineKind::Deleted, ""),
+            line(DiffLineKind::Added, "+plus"),
+            line(DiffLineKind::Added, "tab\r"),
+            line(DiffLineKind::NoNewline, ""),
+        ]))
+        .expect("hunk json");
+        assert_eq!(value["oldStart"], 1);
+        assert_eq!(value["oldLines"], 2);
+        assert_eq!(value["newStart"], 1);
+        assert_eq!(value["newLines"], 3);
+        assert_eq!(value["body"], "  kept\n-\n++plus\n+tab\r\n\\");
+        assert!(value.get("lines").is_none());
+    }
+
+    #[test]
+    fn empty_hunks_serialize_an_empty_body() {
+        assert_eq!(serde_json::to_value(hunk(Vec::new())).unwrap()["body"], "");
+    }
+
+    #[test]
+    fn hunk_bodies_stay_close_to_the_legacy_patch_size() {
+        let added = |text: &str| hunk(vec![line(DiffLineKind::Added, text); 20_000]);
+        let short = serde_json::to_string(&added("x")).expect("short");
+        // Legacy JSON patch: `+x\n` per line inside the patch string (~80 KiB).
+        assert!(short.len() < 81_000, "{}", short.len());
+        let medium = serde_json::to_string(&added(&"a".repeat(80))).expect("medium");
+        // Legacy JSON patch: `+` + 80 chars + escaped newline per line.
+        assert!(medium.len() < 1_670_000, "{}", medium.len());
+    }
 }
