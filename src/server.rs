@@ -1,6 +1,6 @@
 use axum::{
     Json, Router,
-    extract::{Path, Request, State, rejection::JsonRejection},
+    extract::{Path, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{
@@ -14,6 +14,8 @@ use std::{
     collections::HashMap,
     fs,
     hash::Hasher,
+    io,
+    net::Ipv4Addr,
     path::{Path as FsPath, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -21,25 +23,28 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    net::TcpListener,
+    io::BufReader,
+    net::{TcpListener, UnixStream},
     sync::{Notify, broadcast, mpsc, watch},
 };
 
 use crate::{
     api::{self, AppState},
     assets,
-    cli::Cli,
-    daemon, git,
-    protocol::{self, Register},
-    registry::{self, Registration, Registry},
+    cli::{Cli, DEFAULT_PORT},
+    daemon::{self, ControlSocket, DaemonFiles},
+    git,
+    protocol::{self, Command, Health, PROTOCOL, Reply},
+    registry::{self, Registry},
 };
 
 /// How often a repository's shared watcher re-stats its Git metadata.
 const CHANGE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How often an open event stream refreshes its session deadline in the registry.
 const SESSION_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
-/// How often the shutdown loop re-reads the runtime metadata it republishes for later CLIs.
-const METADATA_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+/// How often the control loop republishes the private socket and runtime metadata that
+/// temporary-directory cleanup can remove while the daemon keeps serving.
+const CONTROL_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 struct Sessions {
     registry: Registry,
@@ -55,9 +60,6 @@ struct ServerState {
     closed: broadcast::Sender<String>,
     /// One shared fingerprint watcher per open registration, however many tabs subscribe.
     watchers: Watchers,
-    /// The exact `Authorization` header value, assembled once so no request pays a format.
-    authorization: Arc<str>,
-    token: Arc<str>,
     changed: Arc<Notify>,
     /// Fires once the server stops, so open event streams end their bodies instead of
     /// holding the graceful shutdown open until it times out.
@@ -65,7 +67,7 @@ struct ServerState {
 }
 
 impl ServerState {
-    fn new(registry: Registry, token: String) -> Self {
+    fn new(registry: Registry) -> Self {
         let (closed, _) = broadcast::channel(64);
         let (stopping, _) = broadcast::channel(1);
         Self {
@@ -75,8 +77,6 @@ impl ServerState {
             })),
             closed,
             watchers: Watchers::default(),
-            authorization: format!("Bearer {token}").into(),
-            token: token.into(),
             changed: Arc::new(Notify::new()),
             stopping,
         }
@@ -269,33 +269,59 @@ impl From<registry::Error> for Failure {
 }
 
 pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let files = daemon::server_files(cli.port)?;
-    let _guard = daemon::cache_lock(&files)?.ok_or("A gitto server already owns this cache")?;
-    let registry = Registry::load(files.registry.clone(), Instant::now())?;
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, cli.port)).await.map_err(|error| {
-        if error.kind() == std::io::ErrorKind::AddrInUse {
-            std::io::Error::new(error.kind(), format!("Port {} is already in use. Use --port <port> to choose another fixed port.", cli.port))
-        } else {
-            error
-        }
+    let files = daemon::daemon_files()?;
+    let _guard = daemon::daemon_lock(&files)?.ok_or_else(|| {
+        let running = daemon::running_port(&files)
+            .map(|port| format!(" on port {port}"))
+            .unwrap_or_default();
+        format!(
+            "A gitto daemon is already running{running}. Stop it with `gitto --kill` before starting another one."
+        )
     })?;
+    // The lock proves no live daemon owns the cache, so a crashed daemon's leftovers can go.
+    daemon::remove_control_files(&files);
+    let port = cli.port.unwrap_or(DEFAULT_PORT);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .await
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::AddrInUse {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "Port {port} is already in use. Use --port <port> to choose another port."
+                    ),
+                )
+            } else {
+                error
+            }
+        })?;
     let host = listener.local_addr()?.to_string();
-    let token = daemon::server_token(&files, cli.port)?;
-    let state = ServerState::new(registry, token);
+    let registry = Registry::load(files.registry.clone(), Instant::now())?;
+    // Bind and publish only after the HTTP listener owns the port, so a failed start leaves no
+    // control surface that claims to be ready.
+    let socket = ControlSocket::bind(&files)?;
+    daemon::publish_metadata(&files, port)?;
+    let state = ServerState::new(registry);
+    let control = tokio::spawn(control_loop(state.clone(), files.clone(), socket, port));
     let app = application(state.clone(), host);
     let (stopped, signal) = tokio::sync::oneshot::channel();
     let serving = axum::serve(listener, app).with_graceful_shutdown(async move {
-        shutdown(state, files, cli.port).await;
+        shutdown(state).await;
         let _ = stopped.send(());
     });
-    finish_server(
+    let result = finish_server(
         std::future::IntoFuture::into_future(serving),
         async {
             let _ = signal.await;
         },
         Duration::from_secs(5),
     )
-    .await?;
+    .await;
+    control.abort();
+    let _ = control.await;
+    // Still holding the daemon lock, so no other daemon can have claimed these paths.
+    daemon::remove_control_files(&files);
+    result?;
     Ok(())
 }
 
@@ -318,12 +344,6 @@ async fn finish_server(
 }
 
 fn application(state: ServerState, host: String) -> Router {
-    let control = Router::new()
-        .route("/health", get(health))
-        .route("/repos", get(registrations).post(register))
-        .route("/shutdown", post(shutdown_server))
-        .fallback(|| async { Failure(StatusCode::NOT_FOUND, "Unknown control route".into()) })
-        .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
     // The API router is built once; each request resolves its repository from the `{id}`
     // path segment into the `AppState` extension the handlers read.
     let api = api::routes().layer(middleware::from_fn_with_state(
@@ -335,7 +355,6 @@ fn application(state: ServerState, host: String) -> Router {
         .route("/events", get(events))
         .merge(api);
     Router::new()
-        .nest("/_gitto", control)
         .nest("/r/{id}/api", repository_api)
         .route("/r/{id}", get(repository_redirect))
         .route("/r/{id}/", get(repository_page))
@@ -348,90 +367,122 @@ fn application(state: ServerState, host: String) -> Router {
         .layer(middleware::from_fn_with_state(host, protect))
 }
 
-async fn authorize(State(state): State<ServerState>, request: Request, next: Next) -> Response {
-    let presented = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .map(HeaderValue::as_bytes)
-        .unwrap_or_default();
-    if !credentials_match(presented, state.authorization.as_bytes()) {
-        return Failure(
-            StatusCode::UNAUTHORIZED,
-            "Local CLI authorization required".into(),
-        )
-        .into_response();
+/// Accept CLI requests on the private Unix socket for as long as the daemon serves.
+async fn control_loop(
+    state: ServerState,
+    files: DaemonFiles,
+    mut socket: ControlSocket,
+    port: u16,
+) {
+    let mut refresh = tokio::time::interval(CONTROL_REFRESH_INTERVAL);
+    // Missed refreshes while the runtime was busy re-arm from now instead of replaying.
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut stopping = state.stopping.subscribe();
+    let mut last_error: Option<String> = None;
+    loop {
+        tokio::select! {
+            accepted = socket.accept() => match accepted {
+                Ok(stream) => {
+                    let state = state.clone();
+                    tokio::spawn(async move { answer_control(state, stream, port).await });
+                }
+                Err(error) => {
+                    // A removed socket file is repaired here; anything else waits a beat so a
+                    // persistent accept failure cannot spin a CPU.
+                    match socket.refresh() {
+                        Ok(_) => report_control_error(&mut last_error, error),
+                        Err(refresh_error) => report_control_error(&mut last_error, refresh_error),
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            },
+            _ = refresh.tick() => {
+                // Temporary-directory cleanup can remove the socket and the metadata while
+                // this daemon keeps serving: republish them so later CLI calls stay possible.
+                if let Err(error) = daemon::ensure_metadata(&files, port) {
+                    report_control_error(&mut last_error, error);
+                } else if let Err(error) = socket.refresh() {
+                    report_control_error(&mut last_error, error);
+                } else {
+                    last_error = None;
+                }
+            }
+            // A committed stop also ends the control surface; the CLI response was already
+            // written by its own task.
+            _ = stopping.recv() => break,
+        }
     }
-    next.run(request).await
 }
 
-/// Compare credentials without an early return, so response timing cannot reveal how much
-/// of the private token a caller guessed. Only the length stays observable.
-fn credentials_match(presented: &[u8], expected: &[u8]) -> bool {
-    let mut difference = presented.len() ^ expected.len();
-    for (index, byte) in expected.iter().enumerate() {
-        difference |= usize::from(presented.get(index).copied().unwrap_or(0) ^ byte);
+fn report_control_error(last: &mut Option<String>, error: impl std::fmt::Display) {
+    let message = error.to_string();
+    if last.as_deref() != Some(&message) {
+        eprintln!("gitto: control socket: {message}");
+        *last = Some(message);
     }
-    difference == 0
 }
 
-async fn health(State(state): State<ServerState>) -> Result<Json<protocol::Health>, Failure> {
-    drop(state.lock().await?);
-    Ok(Json(protocol::Health {
-        protocol: protocol::PROTOCOL,
-        version: env!("CARGO_PKG_VERSION").into(),
-    }))
-}
-
-async fn registrations(
-    State(state): State<ServerState>,
-) -> Result<Json<Vec<Registration>>, Failure> {
-    Ok(Json(state.lock().await?.registry.list(Instant::now())))
-}
-
-/// Commit an explicit stop. The response is sent before the graceful shutdown drains it,
-/// and repeated requests are harmless because the flag is already set.
-async fn shutdown_server(
-    State(state): State<ServerState>,
-) -> Result<Json<serde_json::Value>, Failure> {
-    state.sessions.lock().await.stopping = true;
-    state.notify_stopping();
-    state.changed.notify_one();
-    Ok(Json(serde_json::json!({})))
-}
-
-async fn register(
-    State(state): State<ServerState>,
-    input: Result<Json<Register>, JsonRejection>,
-) -> Response {
-    let Json(input) = match input {
-        Ok(input) => input,
-        Err(error) => return Failure(error.status(), error.body_text()).into_response(),
+async fn answer_control(state: ServerState, stream: UnixStream, port: u16) {
+    let (read, mut write) = stream.into_split();
+    let mut reader = BufReader::new(read);
+    let reply = match protocol::read_message::<_, Command>(&mut reader).await {
+        Ok(command) => control_reply(state, command, port).await,
+        Err(error) => Reply::Error {
+            error: error.to_string(),
+        },
     };
-    if !input.path.is_absolute() {
-        return Failure(
-            StatusCode::BAD_REQUEST,
-            "Repository path must be absolute".into(),
-        )
-        .into_response();
+    let _ = protocol::write_message(&mut write, &reply).await;
+}
+
+/// Answer one control command. Health never reads the registry, so a starting or stopping
+/// daemon still identifies itself and a CLI can report the real state.
+async fn control_reply(state: ServerState, command: Command, port: u16) -> Reply {
+    match command {
+        Command::Health => Reply::Health {
+            health: Health {
+                protocol: PROTOCOL,
+                version: env!("CARGO_PKG_VERSION").into(),
+                port,
+            },
+        },
+        Command::List => match state.lock().await {
+            Ok(sessions) => Reply::Registrations {
+                registrations: sessions.registry.list(Instant::now()),
+            },
+            Err(Failure(_, error)) => Reply::Error { error },
+        },
+        Command::Register { path } => register_repository(&state, path).await,
+        // An explicit stop is committed before the reply is written, and repeated requests
+        // are harmless because the flag is already set.
+        Command::Shutdown => {
+            state.sessions.lock().await.stopping = true;
+            state.notify_stopping();
+            state.changed.notify_one();
+            Reply::Stopped
+        }
     }
-    let path = match git::discover_repository_root(&input.path).await {
-        Ok(path) => path,
-        Err(error) => return error.into_response(),
-    };
-    let result = state
+}
+
+async fn register_repository(state: &ServerState, path: PathBuf) -> Reply {
+    if !path.is_absolute() {
+        return Reply::Error {
+            error: "Repository path must be absolute".into(),
+        };
+    }
+    match state
         .mutate(move |sessions| {
             sessions
                 .registry
                 .register(path, Instant::now())
                 .map_err(Failure::from)
         })
-        .await;
-    match result {
+        .await
+    {
         Ok(registration) => {
             state.changed.notify_one();
-            Json(registration).into_response()
+            Reply::Registered { registration }
         }
-        Err(error) => error.into_response(),
+        Err(Failure(_, error)) => Reply::Error { error },
     }
 }
 
@@ -866,7 +917,7 @@ async fn repository_redirect(
     Ok(Redirect::permanent(&format!("/r/{id}/{query}")))
 }
 
-async fn shutdown(state: ServerState, files: daemon::ServerFiles, port: u16) {
+async fn shutdown(state: ServerState) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
@@ -893,8 +944,6 @@ async fn shutdown(state: ServerState, files: daemon::ServerFiles, port: u16) {
         }
     };
     tokio::pin!(stop_signal);
-    let mut metadata_error: Option<String> = None;
-    let mut next_metadata_check = Instant::now();
     loop {
         tokio::select! {
             _ = tick.tick() => {},
@@ -903,22 +952,6 @@ async fn shutdown(state: ServerState, files: daemon::ServerFiles, port: u16) {
                 state.sessions.lock().await.stopping = true;
                 state.notify_stopping();
                 return;
-            }
-        }
-        // Temporary-directory cleanup can remove the token while this server keeps serving.
-        // Keep it published so a CLI started afterwards can still authenticate, without
-        // re-reading and parsing the metadata file on every tick.
-        if Instant::now() >= next_metadata_check {
-            next_metadata_check = Instant::now() + METADATA_CHECK_INTERVAL;
-            match daemon::ensure_metadata(&files, port, &state.token) {
-                Ok(()) => metadata_error = None,
-                Err(error) => {
-                    let message = error.to_string();
-                    if metadata_error.as_deref() != Some(&message) {
-                        eprintln!("gitto: could not republish the runtime metadata: {message}");
-                        metadata_error = Some(message);
-                    }
-                }
             }
         }
         // Commit shutdown under the same lock used by registrations and heartbeats.
@@ -1044,7 +1077,7 @@ mod tests {
             let mut registry = Registry::load(directory.join("registry.json"), now).unwrap();
             let first = registry.register(directory.join("one"), now).unwrap();
             let second = registry.register(directory.join("two"), now).unwrap();
-            let state = ServerState::new(registry, "test-secret".into());
+            let state = ServerState::new(registry);
             let app = application(state.clone(), "127.0.0.1:47319".into());
             Self {
                 directory,
@@ -1282,14 +1315,135 @@ mod tests {
         assert_ne!(before, fingerprint(&tree.0, status));
     }
 
-    #[test]
-    fn only_the_exact_authorization_header_is_accepted() {
-        let expected = b"Bearer secret";
-        assert!(credentials_match(expected, expected));
-        assert!(!credentials_match(b"Bearer secreT", expected));
-        assert!(!credentials_match(b"Bearer secre", expected));
-        assert!(!credentials_match(b"Bearer secret ", expected));
-        assert!(!credentials_match(b"", expected));
+    async fn json(response: Response) -> serde_json::Value {
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn control_replies_cover_health_list_registration_and_shutdown() {
+        let fixture = TestApp::new();
+        let port = 5000;
+        match control_reply(fixture.state.clone(), Command::Health, port).await {
+            Reply::Health { health } => {
+                assert_eq!(health.protocol, PROTOCOL);
+                assert_eq!(health.version, env!("CARGO_PKG_VERSION"));
+                assert_eq!(health.port, port);
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        match control_reply(fixture.state.clone(), Command::List, port).await {
+            Reply::Registrations { registrations } => {
+                assert_eq!(registrations.len(), 2);
+                assert_eq!(registrations[0].id, fixture.ids[0]);
+                assert_eq!(registrations[1].id, fixture.ids[1]);
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        // The daemon only accepts absolute paths; the CLI resolves the repository first.
+        match control_reply(
+            fixture.state.clone(),
+            Command::Register {
+                path: PathBuf::from("relative"),
+            },
+            port,
+        )
+        .await
+        {
+            Reply::Error { error } => assert!(error.contains("absolute"), "{error}"),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        let path = fixture.directory.join("three");
+        match control_reply(
+            fixture.state.clone(),
+            Command::Register { path: path.clone() },
+            port,
+        )
+        .await
+        {
+            Reply::Registered { registration } => {
+                assert_eq!(registration.path, path);
+                assert_eq!(registration.id.len(), 32);
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        // A stop is committed before the reply, and repeating it is harmless.
+        for _ in 0..2 {
+            assert!(matches!(
+                control_reply(fixture.state.clone(), Command::Shutdown, port).await,
+                Reply::Stopped
+            ));
+        }
+        assert!(fixture.state.sessions.lock().await.stopping);
+        assert!(matches!(
+            control_reply(fixture.state.clone(), Command::List, port).await,
+            Reply::Error { .. }
+        ));
+        // Registrations survive a restart: IDs are persisted, sessions are not.
+        let reloaded =
+            Registry::load(fixture.directory.join("registry.json"), Instant::now()).unwrap();
+        assert_eq!(reloaded.list(Instant::now()).len(), 3);
+    }
+
+    fn daemon_files(fixture: &TestApp) -> DaemonFiles {
+        let directory = fixture.directory.join("cache");
+        fs::create_dir_all(&directory).unwrap();
+        DaemonFiles::in_directory(directory)
+    }
+
+    async fn control_request(files: &DaemonFiles, command: Command) -> Reply {
+        let stream = tokio::net::UnixStream::connect(&files.socket)
+            .await
+            .unwrap();
+        let (read, mut write) = stream.into_split();
+        protocol::write_message(&mut write, &command).await.unwrap();
+        let mut reader = BufReader::new(read);
+        protocol::read_message::<_, Reply>(&mut reader)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn control_socket_serves_commands_until_shutdown() {
+        let fixture = TestApp::new();
+        let files = daemon_files(&fixture);
+        let socket = ControlSocket::bind(&files).unwrap();
+        let control = tokio::spawn(control_loop(
+            fixture.state.clone(),
+            files.clone(),
+            socket,
+            47319,
+        ));
+        match control_request(&files, Command::Health).await {
+            Reply::Health { health } => assert_eq!(health.port, 47319),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        match control_request(&files, Command::List).await {
+            Reply::Registrations { registrations } => assert_eq!(registrations.len(), 2),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+        assert!(matches!(
+            control_request(&files, Command::Shutdown).await,
+            Reply::Stopped
+        ));
+        assert!(fixture.state.sessions.lock().await.stopping);
+        // The control surface ends once the stop is committed.
+        let ended = tokio::time::timeout(Duration::from_secs(1), control).await;
+        assert!(ended.is_ok(), "a stop must end the control loop");
+    }
+
+    #[tokio::test]
+    async fn explicit_stop_ends_the_server_lifecycle() {
+        let fixture = TestApp::new();
+        assert!(matches!(
+            control_reply(fixture.state.clone(), Command::Shutdown, 47319).await,
+            Reply::Stopped
+        ));
+        let stopped =
+            tokio::time::timeout(Duration::from_secs(1), shutdown(fixture.state.clone())).await;
+        assert!(stopped.is_ok(), "an explicit stop must end the server loop");
     }
 
     #[tokio::test]
@@ -1314,181 +1468,6 @@ mod tests {
             !watchers.active.lock().await["repo"].task.is_finished(),
             "a dead entry must be replaced by a running watcher"
         );
-    }
-
-    async fn json(response: Response) -> serde_json::Value {
-        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        serde_json::from_slice(&body).unwrap()
-    }
-
-    #[tokio::test]
-    async fn control_routes_require_the_private_cli_token() {
-        let fixture = TestApp::new();
-        for uri in ["/_gitto/health", "/_gitto/repos"] {
-            for headers in [
-                vec![],
-                vec![("X-Gitto-Request", "1")],
-                vec![("Authorization", "Bearer wrong")],
-            ] {
-                assert_eq!(
-                    fixture.request("GET", uri, &headers, "").await.status(),
-                    StatusCode::UNAUTHORIZED
-                );
-            }
-        }
-        let health = fixture
-            .request(
-                "GET",
-                "/_gitto/health",
-                &[("Authorization", "Bearer test-secret")],
-                "",
-            )
-            .await;
-        assert_eq!(health.status(), StatusCode::OK);
-        assert_eq!(json(health).await["protocol"], 1);
-        let response = fixture
-            .request(
-                "GET",
-                "/_gitto/repos",
-                &[("Authorization", "Bearer test-secret")],
-                "",
-            )
-            .await;
-        let entries = json(response).await;
-        assert_eq!(entries.as_array().unwrap().len(), 2);
-        assert_eq!(entries[0]["id"], fixture.ids[0]);
-        assert_eq!(entries[1]["id"], fixture.ids[1]);
-        assert_eq!(
-            fixture
-                .request(
-                    "POST",
-                    "/_gitto/repos",
-                    &[("Content-Type", "application/json")],
-                    r#"{"path":"/tmp"}"#
-                )
-                .await
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-    }
-
-    #[tokio::test]
-    async fn shutdown_is_authenticated_and_idempotent() {
-        let fixture = TestApp::new();
-        assert_eq!(
-            fixture
-                .request("POST", "/_gitto/shutdown", &[], "")
-                .await
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-        for _ in 0..2 {
-            let response = fixture
-                .request(
-                    "POST",
-                    "/_gitto/shutdown",
-                    &[("Authorization", "Bearer test-secret")],
-                    "",
-                )
-                .await;
-            assert_eq!(response.status(), StatusCode::OK);
-        }
-        assert!(fixture.state.sessions.lock().await.stopping);
-        assert_eq!(
-            fixture
-                .request(
-                    "GET",
-                    "/_gitto/health",
-                    &[("Authorization", "Bearer test-secret")],
-                    ""
-                )
-                .await
-                .status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-    }
-
-    #[tokio::test]
-    async fn explicit_stop_ends_the_server_lifecycle() {
-        let fixture = TestApp::new();
-        let files = daemon::ServerFiles::in_directory(fixture.directory.join("cache"));
-        std::fs::create_dir(&files.directory).unwrap();
-        let response = fixture
-            .request(
-                "POST",
-                "/_gitto/shutdown",
-                &[("Authorization", "Bearer test-secret")],
-                "",
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let stopped = tokio::time::timeout(
-            Duration::from_secs(1),
-            shutdown(fixture.state.clone(), files, 47319),
-        )
-        .await;
-        assert!(stopped.is_ok(), "an explicit stop must end the server loop");
-    }
-
-    #[tokio::test]
-    async fn registration_rejects_malformed_and_relative_paths_as_json() {
-        let fixture = TestApp::new();
-        for (body, expected) in [
-            (r#"{"path":"relative"}"#, StatusCode::BAD_REQUEST),
-            // Valid JSON that does not fit the registration shape.
-            ("{}", StatusCode::UNPROCESSABLE_ENTITY),
-            ("invalid", StatusCode::BAD_REQUEST),
-        ] {
-            let response = fixture
-                .request(
-                    "POST",
-                    "/_gitto/repos",
-                    &[
-                        ("Authorization", "Bearer test-secret"),
-                        ("Content-Type", "application/json"),
-                    ],
-                    body,
-                )
-                .await;
-            assert_eq!(response.status(), expected);
-            assert!(json(response).await["error"].is_string());
-        }
-        // The extractor's own status survives, so a missing JSON content type is a 415.
-        let response = fixture
-            .request(
-                "POST",
-                "/_gitto/repos",
-                &[("Authorization", "Bearer test-secret")],
-                r#"{"path":"/tmp"}"#,
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        assert!(json(response).await["error"].is_string());
-    }
-
-    #[tokio::test]
-    async fn an_oversized_registration_body_is_rejected_before_parsing() {
-        let fixture = TestApp::new();
-        // Larger than the extractor's default 2 MiB body limit.
-        let body = format!(
-            "{{\"path\":\"/tmp\",\"pad\":\"{}\"}}",
-            "x".repeat(3 * 1024 * 1024)
-        );
-        let response = fixture
-            .request(
-                "POST",
-                "/_gitto/repos",
-                &[
-                    ("Authorization", "Bearer test-secret"),
-                    ("Content-Type", "application/json"),
-                ],
-                &body,
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert!(json(response).await["error"].is_string());
     }
 
     #[tokio::test]
@@ -1650,15 +1629,6 @@ mod tests {
     async fn requests_cannot_resurrect_a_server_after_shutdown_is_committed() {
         let fixture = TestApp::new();
         fixture.state.sessions.lock().await.stopping = true;
-        for uri in ["/_gitto/health", "/_gitto/repos"] {
-            assert_eq!(
-                fixture
-                    .request("GET", uri, &[("Authorization", "Bearer test-secret")], "")
-                    .await
-                    .status(),
-                StatusCode::SERVICE_UNAVAILABLE
-            );
-        }
         assert_eq!(
             fixture
                 .request(
@@ -2012,15 +1982,11 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(50), next_chunk(&mut body, &mut idle)).await;
         assert!(pending.is_err(), "an idle event stream keeps its body open");
 
-        let response = fixture
-            .request(
-                "POST",
-                "/_gitto/shutdown",
-                &[("Authorization", "Bearer test-secret")],
-                "",
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
+        // A committed stop ends every open stream without needing the HTTP surface.
+        assert!(matches!(
+            control_reply(fixture.state.clone(), Command::Shutdown, 47319).await,
+            Reply::Stopped
+        ));
 
         // The body ends without the drain timeout having to cut it off.
         let mut text = String::new();
