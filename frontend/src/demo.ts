@@ -1,7 +1,17 @@
 import packageJson from "../package.json";
+import { lineChanges } from "./diffLines";
 
 import type { SearchResult } from "./searchResults";
-import type { Commit, DiffView, FileView, Repo, Status, StatusEntry, TreeEntry } from "./types";
+import type {
+  Commit,
+  DiffView,
+  FilePreview,
+  FileView,
+  Repo,
+  Status,
+  StatusEntry,
+  TreeEntry,
+} from "./types";
 
 type Snapshot = Record<string, string>;
 const initialId = "a10c001000000000000000000000000000000000";
@@ -189,6 +199,30 @@ function search(files: Snapshot, query: string): SearchResult {
   return result;
 }
 
+function textFileView(
+  path: string,
+  content: string,
+  files: Snapshot,
+  comparison: [Snapshot, Snapshot],
+  removed: boolean,
+): FilePreview {
+  const size = new TextEncoder().encode(content).length;
+  const count = Math.max(1, content.split("\n").length - Number(content.endsWith("\n")));
+  const changes = removed
+    ? [{ line: 1, endLine: count, kind: "deleted" as const }]
+    : lineChanges(diff(...comparison, path).patch, count);
+  return {
+    entry: { name: path.slice(path.lastIndexOf("/") + 1), path, kind: "blob", size },
+    path,
+    kind: "text",
+    content,
+    size,
+    removed,
+    changes,
+    changesTruncated: false,
+  };
+}
+
 const liveFetch = globalThis.fetch;
 const error = (message: string, status: number) => Response.json({ error: message }, { status });
 
@@ -216,11 +250,35 @@ export const demoFetch: typeof fetch = async (input, init) => {
       })),
     } satisfies Repo);
   if (url.pathname === "/api/status") return Response.json(status);
+  const query = url.searchParams;
+  if (url.pathname === "/api/file-view") {
+    const revision = query.get("revision") ?? "HEAD";
+    const path = query.get("path") ?? "";
+    const worktreeView = revision === "HEAD" || revision === "refs/heads/main";
+    const id = worktreeView ? headId : (branches[revision] ?? revision);
+    const commit = commits.find((item) => item.id === id);
+    if (!commit) return error(`Unknown demo revision: ${revision}`, 404);
+    const files = snapshots[id];
+    const inHead = Object.hasOwn(snapshots[headId], path);
+    const inIndex = Object.hasOwn(index, path);
+    const inWorktree = Object.hasOwn(worktree, path);
+    if (!worktreeView) {
+      if (!Object.hasOwn(files, path)) return error(`File not found: ${path}`, 404);
+      const parent = commit.parents.length ? snapshots[commit.parents[0]] : {};
+      return Response.json(textFileView(path, files[path], files, [parent, files], false));
+    }
+    const removed = (inHead && (!inIndex || !inWorktree)) || (!inHead && inIndex && !inWorktree);
+    if (removed) {
+      const content = inHead ? snapshots[headId][path] : index[path];
+      return Response.json(textFileView(path, content, files, [index, worktree], true));
+    }
+    if (!inWorktree) return error(`File not found: ${path}`, 404);
+    return Response.json(textFileView(path, worktree[path], files, [head, worktree], false));
+  }
   if (
     !["/api/commits", "/api/tree", "/api/file", "/api/search", "/api/diff"].includes(url.pathname)
   )
     return error("Unknown demo API route.", 404);
-  const query = url.searchParams;
   const source = query.get("source") ?? (url.pathname === "/api/file" ? "commit" : "");
   const revision = query.get("revision") ?? "HEAD";
   const usesRevision = ["/api/commits", "/api/tree"].includes(url.pathname) || source === "commit";

@@ -1,7 +1,9 @@
 import { cleanup } from "@testing-library/react";
 import { afterEach, vi } from "vite-plus/test";
 
-import type { TreeEntry } from "./types";
+import { lineChanges } from "./diffLines";
+
+import type { DiffView, TreeEntry } from "./types";
 
 export const repo = {
   appVersion: "9.8.7",
@@ -60,6 +62,7 @@ export function installFetch(
     commitStats?: unknown;
     diffPromise?: Promise<unknown>;
     fileContent?: string;
+    fileViewData?: unknown;
     searchData?: unknown;
     trees?: Record<string, typeof tree.entries>;
     stats?: Record<string, { additions: number; deletions: number; binary?: boolean }>;
@@ -85,7 +88,7 @@ export function installFetch(
     untracked: withStats(statusData.untracked, "untracked"),
     conflicts: withStats(statusData.conflicts, "unstaged"),
   });
-  const diffData = options.diffData ?? {
+  const diffData = (options.diffData ?? {
     patch: "@@ -1 +1 @@\n-old\n+new",
     files: [
       {
@@ -99,7 +102,7 @@ export function installFetch(
       },
     ],
     truncated: false,
-  };
+  }) as DiffView;
   const fetchMock = vi
     .spyOn(globalThis, "fetch")
     .mockImplementation(async (input: RequestInfo | URL) => {
@@ -115,6 +118,52 @@ export function installFetch(
       }
       if (url === "/api/status") return response(statusResponse());
       if (url.startsWith("/api/search")) return response(options.searchData);
+      if (url.startsWith("/api/file-view")) {
+        if (options.fileViewData) return response(options.fileViewData);
+        const params = new URL(url, "http://localhost").searchParams;
+        const path = params.get("path") ?? "";
+        const entries = options.trees ? Object.values(options.trees).flat() : tree.entries;
+        const tracked = entries.find((entry) => entry.path === path);
+        const local = [...statusData.untracked, ...statusData.staged, ...statusData.unstaged].some(
+          (entry) =>
+            entry.path === path &&
+            ["untracked", "added", "renamed", "copied"].includes(entry.status),
+        );
+        if (!tracked && !local) {
+          return response({ error: `File not found: ${path}` }, 404);
+        }
+        const untracked = statusData.untracked.some((entry) => entry.path === path);
+        const removed =
+          !untracked &&
+          [...statusData.staged, ...statusData.unstaged].some(
+            (entry) =>
+              (entry.path === path && entry.status === "deleted") ||
+              (entry.oldPath === path && entry.status === "renamed"),
+          );
+        const content = options.fileContent ?? "# gitto\n";
+        const size = new TextEncoder().encode(content).length;
+        const entry = tracked ?? {
+          name: path.slice(path.lastIndexOf("/") + 1),
+          path,
+          kind: "blob" as const,
+          size: null,
+        };
+        const count = Math.max(1, content.split("\n").length - Number(content.endsWith("\n")));
+        return response({
+          entry,
+          path,
+          kind: "text",
+          content,
+          size,
+          removed,
+          changes: removed
+            ? [{ line: 1, endLine: count, kind: "deleted" }]
+            : lineChanges(diffData.patch, count),
+          changesTruncated: removed
+            ? false
+            : diffData.truncated || diffData.files.some((file) => file.tooLarge),
+        });
+      }
       if (url.startsWith("/api/file"))
         return response({
           path: new URL(url, "http://localhost").searchParams.get("path"),

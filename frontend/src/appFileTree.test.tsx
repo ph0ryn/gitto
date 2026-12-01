@@ -68,7 +68,7 @@ describe("App file tree", () => {
     await user.click(await within(files).findByRole("button", { name: "new.md" }));
     expect(await screen.findByText("# gitto")).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith(
-      "/api/file?source=worktree&revision=HEAD&path=notes%2Fdeep%2Fnew.md",
+      "/api/file-view?revision=HEAD&path=notes%2Fdeep%2Fnew.md",
       { signal: expect.any(AbortSignal) },
     );
     expect(
@@ -131,10 +131,9 @@ describe("App file tree", () => {
       fireEvent.click(added);
     });
     expect(screen.getByText("# gitto")).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/api/file?source=worktree&revision=HEAD&path=src%2Fnew.ts",
-      { signal: expect.any(AbortSignal) },
-    );
+    expect(fetchMock).toHaveBeenCalledWith("/api/file-view?revision=HEAD&path=src%2Fnew.ts", {
+      signal: expect.any(AbortSignal),
+    });
   });
 
   it("decorates changed files and their parent folders only at the checked-out revision", async () => {

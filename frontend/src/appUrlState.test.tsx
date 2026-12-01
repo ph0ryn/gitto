@@ -181,7 +181,7 @@ describe("URL view state", () => {
       "true",
     );
     expect(fetchMock).toHaveBeenCalledWith(
-      "/api/file?source=index&revision=HEAD&path=notes%2Fdeep%2Fnew.md",
+      "/api/file-view?revision=HEAD&path=notes%2Fdeep%2Fnew.md",
       expect.anything(),
     );
     expect(
@@ -198,7 +198,7 @@ describe("URL view state", () => {
     expect(await screen.findByRole("heading", { name: "README.md" })).toBeVisible();
     expect(screen.getByRole("combobox", { name: "Branch" })).toHaveValue("older1234567");
     expect(fetchMock).toHaveBeenCalledWith(
-      "/api/file?source=commit&revision=older1234567&path=README.md",
+      "/api/file-view?revision=older1234567&path=README.md",
       expect.anything(),
     );
   });

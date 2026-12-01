@@ -62,3 +62,5 @@ export type FileView = {
   changesTruncated?: boolean;
   removed?: boolean;
 };
+/** A file view together with the tree entry the server resolved for it. */
+export type FilePreview = FileView & { entry: TreeEntry };

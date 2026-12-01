@@ -77,7 +77,16 @@ describe("App preview", () => {
         resolvePreview(
           await response(
             next === "file"
-              ? { path: "next.ts", kind: "text", content: "next\n", size: 5 }
+              ? {
+                  entry: { name: "next.ts", path: "next.ts", kind: "blob", size: 5 },
+                  path: "next.ts",
+                  kind: "text",
+                  content: "next\n",
+                  size: 5,
+                  removed: false,
+                  changes: [],
+                  changesTruncated: false,
+                }
               : { patch: "@@ -1 +1 @@\n-old\n+next", files: [], truncated: false },
           ),
         );
@@ -189,7 +198,16 @@ describe("App preview", () => {
             fails
               ? { error: "Obsolete failure" }
               : first === "file"
-                ? { path: "next.ts", kind: "text", content: "obsolete\n", size: 9 }
+                ? {
+                    entry: { name: "next.ts", path: "next.ts", kind: "blob", size: 9 },
+                    path: "next.ts",
+                    kind: "text",
+                    content: "obsolete\n",
+                    size: 9,
+                    removed: false,
+                    changes: [],
+                    changesTruncated: false,
+                  }
                 : { patch: "@@ -1 +1 @@\n-old\n+obsolete", files: [], truncated: false },
             fails ? 500 : 200,
           ),

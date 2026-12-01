@@ -32,10 +32,18 @@ fn split_once_tab(record: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&record[..index], &record[index + 1..]))
 }
 
+/// One `ls-tree -z -l` entry before it is given a repository path.
+pub(crate) struct TreeRecord {
+    pub name: String,
+    pub kind: &'static str,
+    pub oid: String,
+    pub size: Option<usize>,
+}
+
 /// Parse `ls-tree -z -l` records: `<mode> <type> <oid> <right-aligned size>
-/// \t<path>` entries of one tree, sorted with directories first.
-fn parse_tree_entries(output: &[u8], base_path: &str) -> Result<Vec<TreeEntry>, Error> {
-    let mut entries = Vec::new();
+/// \t<path>` entries of one tree.
+pub(crate) fn parse_tree_records(output: &[u8]) -> Result<Vec<TreeRecord>, Error> {
+    let mut records = Vec::new();
     for record in output.split(|&byte| byte == 0) {
         if record.is_empty() {
             continue;
@@ -45,11 +53,11 @@ fn parse_tree_entries(output: &[u8], base_path: &str) -> Result<Vec<TreeEntry>, 
         // Names are display text: a non-UTF-8 name is replaced instead of
         // failing the whole listing. The lossy path cannot be opened again, so
         // the file and diff endpoints answer 404 for it.
-        let name = String::from_utf8_lossy(name);
+        let name = String::from_utf8_lossy(name).into_owned();
         let mut fields = left.splitn(4, |&byte| byte == b' ');
         let mode = fields.next().unwrap_or_default();
         let object_type = fields.next().unwrap_or_default();
-        fields.next(); // skip the object id
+        let oid = fields.next().unwrap_or_default();
         let size = fields.next().unwrap_or_default();
         let object_type = super::utf8(object_type)?;
         let mode = super::utf8(mode)?;
@@ -61,11 +69,6 @@ fn parse_tree_entries(output: &[u8], base_path: &str) -> Result<Vec<TreeEntry>, 
             ("blob", _) => "blob",
             _ => return Err(Error::Unsupported("Unsupported Git tree entry".into())),
         };
-        let path = if base_path.is_empty() {
-            name.to_string()
-        } else {
-            format!("{base_path}/{name}")
-        };
         let size = match kind {
             "blob" | "symlink" => Some(
                 size.parse::<usize>()
@@ -73,13 +76,34 @@ fn parse_tree_entries(output: &[u8], base_path: &str) -> Result<Vec<TreeEntry>, 
             ),
             _ => None,
         };
-        entries.push(TreeEntry {
-            name: name.into_owned(),
-            path,
+        records.push(TreeRecord {
+            name,
             kind,
+            oid: super::utf8(oid)?.to_owned(),
             size,
         });
     }
+    Ok(records)
+}
+
+/// Tree entries for one listing, sorted with directories first.
+fn parse_tree_entries(output: &[u8], base_path: &str) -> Result<Vec<TreeEntry>, Error> {
+    let mut entries: Vec<TreeEntry> = parse_tree_records(output)?
+        .into_iter()
+        .map(|record| {
+            let path = if base_path.is_empty() {
+                record.name.clone()
+            } else {
+                format!("{base_path}/{}", record.name)
+            };
+            TreeEntry {
+                name: record.name,
+                path,
+                kind: record.kind,
+                size: record.size,
+            }
+        })
+        .collect();
     entries.sort_by(|a, b| (a.kind != "tree", &a.name).cmp(&(b.kind != "tree", &b.name)));
     Ok(entries)
 }

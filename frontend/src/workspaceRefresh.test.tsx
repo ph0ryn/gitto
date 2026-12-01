@@ -69,7 +69,7 @@ function Probe({
   openFilePath,
 }: {
   refresh: (signal: AbortSignal) => Promise<{ repo: Repo; status: Status } | null>;
-  refreshPreview?: (signal: AbortSignal, repo: Repo, status: Status) => Promise<void>;
+  refreshPreview?: (signal: AbortSignal) => Promise<void>;
   enabled?: boolean;
   ready?: boolean;
   selectedCommit?: string | null;
@@ -237,7 +237,7 @@ describe("useWorkspaceRefresh", () => {
     );
 
     await act(async () => fireEvent(window, new Event("focus")));
-    expect(refreshPreview).toHaveBeenCalledWith(expect.any(AbortSignal), repo, status);
+    expect(refreshPreview).toHaveBeenCalledWith(expect.any(AbortSignal));
 
     result.rerender(
       <Probe

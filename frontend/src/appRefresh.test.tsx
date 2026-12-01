@@ -39,7 +39,7 @@ describe("App refresh", () => {
       resolveDiff = resolve;
     });
     fetchMock.mockImplementation((input, init) =>
-      typeof input === "string" && input.startsWith("/api/diff?source=worktree")
+      typeof input === "string" && input.startsWith("/api/file-view")
         ? pendingDiff
         : originalFetch(input, init),
     );
@@ -48,13 +48,24 @@ describe("App refresh", () => {
     await waitFor(() =>
       expect(
         fetchMock.mock.calls.some(
-          ([url]) => typeof url === "string" && url.startsWith("/api/diff?source=worktree"),
+          ([url]) => typeof url === "string" && url.startsWith("/api/file-view"),
         ),
       ).toBe(true),
     );
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Close view" }));
-      resolveDiff(await response({ patch: "", files: [], truncated: false }));
+      resolveDiff(
+        await response({
+          entry: { name: "README.md", path: "README.md", kind: "blob", size: 0 },
+          path: "README.md",
+          kind: "text",
+          content: "# gitto\n",
+          size: 8,
+          removed: false,
+          changes: [],
+          changesTruncated: false,
+        }),
+      );
     });
 
     expect(screen.queryByText("# gitto")).not.toBeInTheDocument();
@@ -245,7 +256,7 @@ describe("App refresh", () => {
     });
     const originalFetch = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation((input, init) =>
-      typeof input === "string" && input.startsWith("/api/file")
+      typeof input === "string" && input.startsWith("/api/file-view")
         ? response({ error: "File was removed" }, 404)
         : originalFetch(input, init),
     );
@@ -276,7 +287,7 @@ describe("App refresh", () => {
     });
     fetchMock.mockClear();
     fetchMock.mockImplementation((input, init) =>
-      typeof input === "string" && input.startsWith("/api/file")
+      typeof input === "string" && input.startsWith("/api/file-view")
         ? pendingFile
         : originalFetch(input, init),
     );
@@ -292,12 +303,21 @@ describe("App refresh", () => {
     await refreshOnFocus();
     expect(fetchMock.mock.calls.filter(([url]) => url === "/api/repo")).toHaveLength(2);
     const fileCalls = fetchMock.mock.calls.filter(
-      ([url]) => typeof url === "string" && url.startsWith("/api/file"),
+      ([url]) => typeof url === "string" && url.startsWith("/api/file-view"),
     );
     expect(fileCalls).toHaveLength(1);
     await act(async () => {
       resolveFile(
-        await response({ path: "README.md", kind: "text", content: "Updated preview\n", size: 16 }),
+        await response({
+          entry: { name: "README.md", path: "README.md", kind: "blob", size: 16 },
+          path: "README.md",
+          kind: "text",
+          content: "Updated preview\n",
+          size: 16,
+          removed: false,
+          changes: [],
+          changesTruncated: false,
+        }),
       );
     });
     expect(screen.getByText("Updated preview")).toBeInTheDocument();
@@ -366,7 +386,7 @@ describe("App refresh", () => {
     await refreshOnFocus();
     await waitFor(() => expect(screen.getByText("Removed from working tree")).toBeInTheDocument());
     expect(fetchMock).toHaveBeenCalledWith(
-      "/api/file?source=commit&revision=HEAD&path=notes.md",
+      "/api/file-view?revision=HEAD&path=notes.md",
       expect.anything(),
     );
   });

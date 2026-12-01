@@ -8,7 +8,9 @@ use axum::{
 use serde::Serialize;
 use std::{path::PathBuf, sync::Arc};
 
-use crate::git::{self, CommitsQuery, DiffQuery, FileQuery, RevisionQuery, SearchQuery};
+use crate::git::{
+    self, CommitsQuery, DiffQuery, FileQuery, FileViewQuery, RevisionQuery, SearchQuery,
+};
 
 /// Repository-specific state inserted as a request extension by the server for each
 /// `/r/{id}/api` request.
@@ -69,6 +71,7 @@ where
         .route("/commits", get(commits))
         .route("/tree", get(tree))
         .route("/file", get(file))
+        .route("/file-view", get(file_view))
         .route("/search", get(search))
         .route("/status", get(status))
         .route("/diff", get(diff))
@@ -107,6 +110,16 @@ async fn file(
 ) -> Result<Json<git::FileContent>, git::Error> {
     let Query(query) = query.map_err(|error| git::Error::Invalid(error.body_text()))?;
     Ok(Json(git::Git::open(git_root(&state)).file(query).await?))
+}
+
+async fn file_view(
+    Extension(state): Extension<AppState>,
+    query: Result<Query<FileViewQuery>, QueryRejection>,
+) -> Result<Json<git::FileView>, git::Error> {
+    let Query(query) = query.map_err(|error| git::Error::Invalid(error.body_text()))?;
+    Ok(Json(
+        git::Git::open(git_root(&state)).file_view(query).await?,
+    ))
 }
 
 async fn status(
@@ -179,6 +192,8 @@ mod tests {
         for uri in [
             "/file?source=invalid&path=a",
             "/file",
+            "/file-view",
+            "/file-view?revision=",
             "/commits?limit=invalid",
             "/diff?source=invalid",
             "/diff?source=staged&statsOnly=invalid",

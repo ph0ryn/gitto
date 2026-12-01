@@ -16,37 +16,6 @@ impl IndexEntry {
     }
 }
 
-/// Parse `ls-tree -z` records (`<mode> <type> <oid>\t<path>`, no size column).
-fn parse_ls_tree_entries(output: &[u8]) -> Result<Vec<IndexEntry>, Error> {
-    let mut entries = Vec::new();
-    for record in output.split(|&byte| byte == 0) {
-        if record.is_empty() {
-            continue;
-        }
-        let (left, path) = split_once_tab(record)
-            .ok_or_else(|| Error::Unsupported("Git tree output is malformed".into()))?;
-        let mut fields = left.splitn(3, |&byte| byte == b' ');
-        let mode = super::utf8(fields.next().unwrap_or_default())?;
-        let object_type = super::utf8(fields.next().unwrap_or_default())?;
-        let oid = super::utf8(fields.next().unwrap_or_default())?;
-        if object_type == "tree" {
-            return Err(Error::NotFound(
-                "Path is a directory in the revision".into(),
-            ));
-        }
-        if object_type != "blob" && object_type != "commit" {
-            return Err(Error::Unsupported("Unsupported Git tree entry".into()));
-        }
-        entries.push(IndexEntry {
-            mode: mode.to_owned(),
-            oid: oid.to_owned(),
-            stage: 0,
-            path: super::utf8(path)?.to_owned(),
-        });
-    }
-    Ok(entries)
-}
-
 fn split_once_tab(record: &[u8]) -> Option<(&[u8], &[u8])> {
     let index = record.iter().position(|&byte| byte == b'\t')?;
     Some((&record[..index], &record[index + 1..]))
@@ -131,43 +100,66 @@ impl Git {
                 self.worktree_file(&query.path).await
             }
             FileSource::Index => self.index_file(&query.path).await,
-            FileSource::Commit => {
-                let Some(revision) = self.commit_at(&query.revision).await? else {
-                    return Err(Error::NotFound("Repository has no commits".into()));
-                };
-                let spec = format!("{revision}:{}", query.path);
-                let entry = self.tree_entry(&spec).await?;
-                if entry.is_submodule() {
-                    return Ok(FileContent {
-                        path: query.path,
-                        kind: "submodule",
-                        content: Some(entry.oid),
-                        size: 0,
-                    });
-                }
-                self.blob_content(query.path, &entry.oid).await
-            }
+            FileSource::Commit => self.commit_file(&query.revision, &query.path).await,
         }
     }
 
-    /// The single `ls-tree` record for one path in a commit; absent paths have
-    /// no record.
-    async fn tree_entry(&self, spec: &str) -> Result<IndexEntry, Error> {
-        let (commit, path) = spec
-            .split_once(':')
-            .ok_or_else(|| Error::Unsupported("Git revision spec is malformed".into()))?;
-        let output = self.output(&["ls-tree", "-z", commit, "--", path]).await?;
+    /// The single `ls-tree -l` record for one path in a commit; absent paths
+    /// have no record, while directories keep their tree record.
+    pub(crate) async fn path_entry(
+        &self,
+        revision: &str,
+        path: &str,
+    ) -> Result<Option<super::tree::TreeRecord>, Error> {
+        let output = self
+            .output(&["ls-tree", "-z", "-l", revision, "--", path])
+            .await?;
         if !output.ok() {
             return Err(command::classify_revision(&output.stderr));
         }
-        parse_ls_tree_entries(&output.stdout)?
+        Ok(super::tree::parse_tree_records(&output.stdout)?
             .into_iter()
-            .next()
-            .ok_or_else(|| Error::NotFound("Path does not exist in the revision".into()))
+            .next())
+    }
+
+    /// One file's content from a commit tree.
+    pub(crate) async fn commit_file(
+        &self,
+        revision: &str,
+        path: &str,
+    ) -> Result<FileContent, Error> {
+        let Some(revision) = self.commit_at(revision).await? else {
+            return Err(Error::NotFound("Repository has no commits".into()));
+        };
+        let entry = self
+            .path_entry(&revision, path)
+            .await?
+            .ok_or_else(|| Error::NotFound("Path does not exist in the revision".into()))?;
+        match entry.kind {
+            "tree" => Err(Error::NotFound(
+                "Path is a directory in the revision".into(),
+            )),
+            "submodule" => Ok(FileContent {
+                path: path.to_owned(),
+                kind: "submodule",
+                content: Some(entry.oid),
+                size: 0,
+            }),
+            _ => self.blob_content(path.to_owned(), &entry.oid).await,
+        }
     }
 
     async fn index_file(&self, path: &str) -> Result<FileContent, Error> {
         let entries = self.index_entries(path).await?;
+        self.index_file_with(path, &entries).await
+    }
+
+    /// Index content using records already fetched for the same path.
+    pub(crate) async fn index_file_with(
+        &self,
+        path: &str,
+        entries: &[IndexEntry],
+    ) -> Result<FileContent, Error> {
         if let Some(entry) = entries.iter().find(|entry| entry.is_submodule()) {
             return Ok(FileContent {
                 path: path.to_owned(),
@@ -217,8 +209,17 @@ impl Git {
 
     /// Worktree file content; symlinks show their target instead of being followed.
     pub(crate) async fn worktree_file(&self, path: &str) -> Result<FileContent, Error> {
-        let root = self.root();
         let entries = self.index_entries(path).await?;
+        self.worktree_file_with(path, &entries).await
+    }
+
+    /// Worktree content using index records already fetched for the same path.
+    pub(crate) async fn worktree_file_with(
+        &self,
+        path: &str,
+        entries: &[IndexEntry],
+    ) -> Result<FileContent, Error> {
+        let root = self.root();
         if let Some(entry) = entries.iter().find(|entry| entry.is_submodule()) {
             return Ok(FileContent {
                 path: path.to_owned(),
@@ -345,20 +346,6 @@ mod tests {
         assert_eq!(exact.len(), 1);
         assert_eq!(exact[0].path, "src");
         assert!(exact_path_entries(parse_index_entries(output).unwrap(), "absent").is_empty());
-    }
-
-    #[test]
-    fn ls_tree_records_parse_modes_and_object_ids() {
-        let output = concat!(
-            "100644 blob 3f9b3128787e7f84f5041a6037b4754831b3e80c\tnote.txt\0",
-            "160000 commit 1234567890123456789012345678901234567890\tsub\0",
-        )
-        .as_bytes();
-        let entries = parse_ls_tree_entries(output).unwrap();
-        assert_eq!(entries[0].oid, "3f9b3128787e7f84f5041a6037b4754831b3e80c");
-        assert!(!entries[0].is_submodule());
-        assert!(entries[1].is_submodule());
-        assert!(parse_ls_tree_entries(b"040000 tree abc\tsub\0").is_err());
     }
 
     #[test]

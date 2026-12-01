@@ -1,30 +1,55 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { installFetch, registerCleanup, response, status } from "./appTestSetup";
-import { EMPTY_STATUS, loadFile, loadStatus } from "./workspaceData";
+import { loadFileView, loadStatus } from "./workspaceData";
 
-import type { TreeEntry } from "./types";
-
-describe("loadFile", () => {
+describe("loadFileView", () => {
   registerCleanup();
 
-  it("hands text without contents to the viewer instead of failing the load", async () => {
-    const entry: TreeEntry = { name: "big.txt", path: "big.txt", kind: "blob", size: 4096 };
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      if (typeof input !== "string") throw new Error("expected a request URL");
-      if (input.startsWith("/api/file"))
-        return response({ path: "big.txt", kind: "text", content: null, size: 4096 });
-      throw new Error(`unexpected request: ${input}`);
+  it("requests the server-resolved view for a revision and path in one call", async () => {
+    const fetchMock = installFetch({
+      fileViewData: {
+        entry: { name: "空 白.ts", path: "src/空 白.ts", kind: "blob", size: 8 },
+        path: "src/空 白.ts",
+        kind: "text",
+        content: "# gitto\n",
+        size: 8,
+        removed: false,
+        changes: [],
+        changesTruncated: false,
+      },
     });
 
-    await expect(loadFile(entry, "HEAD", EMPTY_STATUS, true)).resolves.toEqual({
-      path: "big.txt",
-      kind: "text",
+    const preview = await loadFileView("src/空 白.ts", "refs/heads/main");
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/file-view?revision=refs%2Fheads%2Fmain&path=src%2F%E7%A9%BA%20%E7%99%BD.ts",
+    );
+    expect(preview.entry.path).toBe("src/空 白.ts");
+    expect(preview.entry.kind).toBe("blob");
+    expect(preview.content).toBe("# gitto\n");
+  });
+
+  it("keeps text the server could not send as an explained preview", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      response({
+        entry: { name: "big.txt", path: "big.txt", kind: "blob", size: 4096 },
+        path: "big.txt",
+        kind: "text",
+        content: null,
+        size: 4096,
+        removed: false,
+        changes: [],
+        changesTruncated: false,
+      }),
+    );
+
+    await expect(loadFileView("big.txt", "HEAD")).resolves.toMatchObject({
       content: null,
+      kind: "text",
       size: 4096,
     });
-    // No line changes can be computed without contents, so the diff is not requested.
-    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
 

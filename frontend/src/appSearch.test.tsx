@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import App from "./app";
-import { installFetch, registerCleanup } from "./appTestSetup";
+import { installFetch, registerCleanup, tree } from "./appTestSetup";
 
 import type {} from "./fileTree";
 
@@ -19,6 +19,10 @@ describe("App search", () => {
     });
     const fetchMock = installFetch({
       fileContent: "first\nsecond\nconst needle = true;\n",
+      trees: {
+        "": [...tree.entries, { name: "src", path: "src", kind: "tree", size: null }],
+        src: [{ name: "main.ts", path: "src/main.ts", kind: "blob", size: 32 }],
+      },
       searchData: {
         files: [
           {

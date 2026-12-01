@@ -49,7 +49,7 @@ pub struct TreeListing {
     pub revision: String,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct TreeEntry {
     pub name: String,
     pub path: String,
@@ -63,6 +63,37 @@ pub struct FileContent {
     pub kind: &'static str,
     pub content: Option<String>,
     pub size: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LineChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineChange {
+    pub line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<usize>,
+    pub kind: LineChangeKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<bool>,
+}
+
+/// A tree entry together with the file contents opened for it.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileView {
+    pub entry: TreeEntry,
+    #[serde(flatten)]
+    pub file: FileContent,
+    pub removed: bool,
+    pub changes: Vec<LineChange>,
+    pub changes_truncated: bool,
 }
 
 #[derive(Default, Serialize)]
@@ -165,6 +196,13 @@ pub enum FileSource {
 pub struct FileQuery {
     #[serde(default = "commit_source")]
     pub source: FileSource,
+    #[serde(default = "head")]
+    pub revision: String,
+    pub path: String,
+}
+
+#[derive(Deserialize)]
+pub struct FileViewQuery {
     #[serde(default = "head")]
     pub revision: String,
     pub path: String,

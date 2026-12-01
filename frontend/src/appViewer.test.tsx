@@ -144,10 +144,7 @@ describe("App viewer", () => {
     await user.click(await screen.findByRole("button", { name: "main.ts" }));
 
     expect(await screen.findByRole("img", { name: "Modified line 1" })).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledWith("/api/file?source=worktree&revision=HEAD&path=main.ts", {
-      signal: expect.any(AbortSignal),
-    });
-    expect(fetchMock).toHaveBeenCalledWith("/api/diff?source=worktree&revision=HEAD&path=main.ts", {
+    expect(fetchMock).toHaveBeenCalledWith("/api/file-view?revision=HEAD&path=main.ts", {
       signal: expect.any(AbortSignal),
     });
   });
@@ -167,7 +164,7 @@ describe("App viewer", () => {
     await user.click(await screen.findByRole("button", { name: "main.ts" }));
     expect(await screen.findByRole("img", { name: "Deleted line 1" })).toBeInTheDocument();
     expect(screen.getByText("Removed from working tree")).toBeInTheDocument();
-    expect(fetchMock).toHaveBeenCalledWith("/api/file?source=commit&revision=HEAD&path=main.ts", {
+    expect(fetchMock).toHaveBeenCalledWith("/api/file-view?revision=HEAD&path=main.ts", {
       signal: expect.any(AbortSignal),
     });
   });

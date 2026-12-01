@@ -12,10 +12,11 @@ mod search;
 mod status;
 mod tree;
 mod types;
+mod view;
 
 pub use types::{
-    Branch, CommitsQuery, DiffQuery, DiffResult, FileContent, FileQuery, History, RepoInfo,
-    RevisionQuery, SearchQuery, SearchResult, TreeListing, WorkingStatus,
+    Branch, CommitsQuery, DiffQuery, DiffResult, FileContent, FileQuery, FileView, FileViewQuery,
+    History, RepoInfo, RevisionQuery, SearchQuery, SearchResult, TreeListing, WorkingStatus,
 };
 
 use std::path::{Path, PathBuf};

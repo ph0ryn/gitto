@@ -31,7 +31,7 @@ export function useWorkspaceRefresh({
   openFilePath: string | undefined;
   selectedChange: string | null;
   refresh: (signal: AbortSignal) => Promise<{ repo: Repo; status: Status } | null>;
-  refreshPreview: (signal: AbortSignal, repoData: Repo, statusData: Status) => Promise<void>;
+  refreshPreview: (signal: AbortSignal) => Promise<void>;
   controllers: RefObject<RefreshControllers>;
   resetErrors: () => void;
 }) {
@@ -69,7 +69,7 @@ export function useWorkspaceRefresh({
         if (!controllers.current.preview && !selectedCommit && (openFilePath || selectedChange)) {
           const previewController = new AbortController();
           controllers.current.preview = previewController;
-          void refreshPreview(previewController.signal, data.repo, data.status).finally(() => {
+          void refreshPreview(previewController.signal).finally(() => {
             controllers.current.preview = null;
           });
         }

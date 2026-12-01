@@ -490,7 +490,7 @@ describe("Repository session", () => {
     await act(async () => instances[0].open());
     const originalFetch = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation((input, init) =>
-      typeof input === "string" && input.startsWith(`${base}/api/file`)
+      typeof input === "string" && input.startsWith(`${base}/api/file-view`)
         ? Promise.resolve(Response.json({ error: "File was removed" }, { status: 404 }))
         : originalFetch(input, init),
     );

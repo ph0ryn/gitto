@@ -16,7 +16,16 @@ describe("Repository API", () => {
     const fetchMock = vi
       .spyOn(globalThis, "fetch")
       .mockImplementation(async () => Response.json({}));
-    for (const endpoint of ["repo", "status", "tree", "file", "diff", "commits", "search"]) {
+    for (const endpoint of [
+      "repo",
+      "status",
+      "tree",
+      "file",
+      "file-view",
+      "diff",
+      "commits",
+      "search",
+    ]) {
       const path = `/api/${endpoint}?path=space%20%26%3F.ts&revision=HEAD`;
       await api(path);
       expect(fetchMock).toHaveBeenLastCalledWith(`${base}${path}`);

@@ -7,10 +7,9 @@ import { useSearch } from "./useSearch";
 import { readViewLocation, writeViewLocation } from "./viewLocation";
 import {
   EMPTY_STATUS,
-  findFileEntry,
   isHeadRevision,
   loadCommitView,
-  loadFile,
+  loadFileView,
   loadStatus,
   localFilePaths,
 } from "./workspaceData";
@@ -168,7 +167,7 @@ export function useWorkspace() {
       const requestRevision = location.commit ?? location.revision;
       const repoData = await api<Repo>("/api/repo", signal);
       if (signal.aborted) return;
-      const [commitData, treeData, statusData, commitView] = await Promise.all([
+      const [commitData, treeData, statusData, commitView, filePreview] = await Promise.all([
         api<{ commits: Commit[]; hasMore: boolean; total: number }>(
           `/api/commits?revision=${encodeURIComponent(location.revision)}&offset=0&limit=50`,
           signal,
@@ -179,25 +178,21 @@ export function useWorkspace() {
         ),
         loadStatus(signal),
         location.commit ? loadCommitView(location.commit, signal) : null,
+        location.view?.kind === "file"
+          ? loadFileView(location.view.path, requestRevision, signal)
+          : null,
       ]);
-      const local = !repoData.bare && isHeadRevision(requestRevision, repoData);
       let entry: TreeEntry | null = null;
       let file: FileView | null = null;
       let diff: DiffView | null = null;
       let label = "Select a file";
       let selected: string | null = null;
       let path: string | null = null;
-      if (location.view?.kind === "file") {
-        entry = await findFileEntry(
-          location.view.path,
-          treeData.entries,
-          requestRevision,
-          local ? localFilePaths(statusData) : [],
-          signal,
-        );
-        file = await loadFile(entry, requestRevision, statusData, local, signal);
-        label = entry.path;
-        path = entry.path;
+      if (filePreview) {
+        entry = filePreview.entry;
+        file = filePreview;
+        label = filePreview.path;
+        path = filePreview.path;
       } else if (location.view?.kind === "diff") {
         const { source, path: diffPath } = location.view;
         diff =
@@ -328,13 +323,13 @@ export function useWorkspace() {
   const openFilePath = fileView?.path;
 
   const refreshPreview = useCallback(
-    async (signal: AbortSignal, repoData: Repo, statusData: Status) => {
+    async (signal: AbortSignal) => {
       try {
-        if (openFilePath && fileEntry) {
-          const local = !repoData.bare && isHeadRevision(revision, repoData);
-          const data = await loadFile(fileEntry, revision, statusData, local, signal);
+        if (openFilePath) {
+          const data = await loadFileView(openFilePath, revision, signal);
           if (signal.aborted) return;
           setFileView(data);
+          setFileEntry(data.entry);
         } else if (selectedChange && selectedPath) {
           const source = selectedChange.slice(0, selectedChange.indexOf(":"));
           const data = await api<DiffView>(
@@ -354,7 +349,7 @@ export function useWorkspace() {
         }
       }
     },
-    [openFilePath, fileEntry, selectedChange, selectedPath, revision],
+    [openFilePath, selectedChange, selectedPath, revision],
   );
 
   useWorkspaceRefresh({
@@ -482,20 +477,20 @@ export function useWorkspace() {
   async function openEntry(entry: TreeEntry, line?: number) {
     const signal = startPreview();
     try {
-      const data = await loadFile(entry, revision, status, viewingHead && !repo?.bare, signal);
+      const data = await loadFileView(entry.path, revision, signal);
       if (signal.aborted) return;
       setFileView(data);
       setFocusLine(line);
       search.clearQuery();
       setDiffView(null);
       setSelectedChange(null);
-      setSelectedPath(entry.path);
-      setFileEntry(entry);
-      setViewLabel(entry.path);
+      setSelectedPath(data.entry.path);
+      setFileEntry(data.entry);
+      setViewLabel(data.entry.path);
       writeViewLocation({
         revision: historyRevision,
         commit: selectedCommit,
-        view: { kind: "file", path: entry.path },
+        view: { kind: "file", path: data.entry.path },
       });
     } catch (reason) {
       if (!signal.aborted) {
