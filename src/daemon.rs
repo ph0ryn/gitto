@@ -121,14 +121,9 @@ fn runtime_root_candidates() -> Vec<PathBuf> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let mut roots = Vec::new();
-        if let Some(directory) = std::env::var_os("XDG_RUNTIME_DIR") {
-            roots.push(PathBuf::from(directory));
-        }
-        roots.push(PathBuf::from(format!("/run/user/{}", effective_user())));
-        // A per-user namespace under a world-writable root still cannot be entered by another
-        // user once it is created with 0700 and verified to be owned by the current user.
-        roots.push(PathBuf::from("/tmp"));
+        // A single fixed root prevents login sessions, services, and shells from
+        // choosing different namespaces for the same effective user.
+        vec![PathBuf::from("/tmp")]
     }
 }
 
@@ -174,7 +169,17 @@ fn daemon_files_in(runtime_root: PathBuf) -> io::Result<DaemonFiles> {
     // Fail before a daemon is spawned or a directory is created: an unusable socket path
     // cannot be fixed by retrying.
     check_socket_path(&files.socket)?;
-    fs::create_dir_all(&files.directory)?;
+    let mut directory = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    match directory.create(&files.directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
     private_directory(&files.directory)?;
     Ok(files)
 }
@@ -182,15 +187,7 @@ fn daemon_files_in(runtime_root: PathBuf) -> io::Result<DaemonFiles> {
 /// Open the runtime namespace without creating anything. `--list` and `--kill` must not leave
 /// a runtime directory behind for a user who never ran a daemon.
 fn existing_daemon_files() -> io::Result<Option<DaemonFiles>> {
-    for root in runtime_root_candidates() {
-        if !usable_runtime_root(&root) {
-            continue;
-        }
-        if let Some(files) = existing_daemon_files_in(&root)? {
-            return Ok(Some(files));
-        }
-    }
-    Ok(None)
+    existing_daemon_files_in(&runtime_root()?)
 }
 
 fn existing_daemon_files_in(runtime_root: &Path) -> io::Result<Option<DaemonFiles>> {
@@ -933,7 +930,12 @@ mod tests {
         remove_control_socket(&files, &guard);
         assert!(!files.socket.exists());
         drop(guard);
-        assert!(!lock_is_held(&files).unwrap());
+        // A concurrent subprocess can briefly inherit the descriptor before exec.
+        assert!(
+            wait_for_lock_release(&files, Duration::from_secs(1))
+                .await
+                .unwrap()
+        );
     }
 
     #[test]
@@ -983,9 +985,10 @@ mod tests {
     }
 
     #[test]
-    fn the_runtime_namespace_ignores_the_callers_temporary_directory() {
+    fn the_runtime_namespace_ignores_caller_directory_variables() {
         let executable = std::env::current_exe().unwrap();
         let root_for = |temporary: &str| -> String {
+            let xdg = TestRoot::new();
             let output = Process::new(&executable)
                 .args([
                     "--exact",
@@ -994,6 +997,7 @@ mod tests {
                     "--test-threads=1",
                 ])
                 .env("TMPDIR", temporary)
+                .env("XDG_RUNTIME_DIR", &xdg.0)
                 .env("GITTO_PRINT_RUNTIME_ROOT", "1")
                 .output()
                 .unwrap();
