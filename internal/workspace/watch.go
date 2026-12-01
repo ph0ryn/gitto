@@ -32,8 +32,11 @@ type WatchTarget struct {
 	Bare      bool
 }
 
-// Update reports that a watched target changed. Err carries a watcher failure;
-// Generation then keeps its previous value.
+// Update reports that a watched target changed. Generation is the update
+// generation of the target; Err carries a watcher failure. A registration
+// failure reports the generation of the batch that found it, so the error and
+// the refresh it needs arrive together; other failures keep the previous
+// generation.
 type Update struct {
 	Generation uint64
 	Err        error
@@ -51,7 +54,8 @@ type Monitor struct {
 	targets     map[string]*targetState // target key -> active subscriptions
 	watched     map[string]int          // watch path -> number of targets needing it
 	generations map[string]uint64       // target key -> update generation
-	pending     map[string]struct{}     // event paths of the current batch
+	pending     map[string]fsnotify.Op  // event paths and operations of the current batch
+	rescan      bool                    // the current batch rescans the whole scope
 	first       time.Time               // first event of the current batch
 	timer       *time.Timer
 	done        sync.WaitGroup
@@ -82,7 +86,7 @@ func NewMonitor() (*Monitor, error) {
 		targets:     map[string]*targetState{},
 		watched:     map[string]int{},
 		generations: map[string]uint64{},
-		pending:     map[string]struct{}{},
+		pending:     map[string]fsnotify.Op{},
 	}
 	m.done.Add(1)
 	go m.run()
@@ -166,7 +170,8 @@ func (m *Monitor) Close() error {
 	}
 	m.targets = map[string]*targetState{}
 	m.watched = map[string]int{}
-	m.pending = map[string]struct{}{}
+	m.pending = map[string]fsnotify.Op{}
+	m.rescan = false
 	m.mu.Unlock()
 
 	err := m.watcher.Close()
@@ -189,29 +194,64 @@ func (m *Monitor) run() {
 				events = nil
 				continue
 			}
-			m.record(ev.Name)
+			m.record(ev)
 		case err, ok := <-errs:
 			if !ok {
 				errs = nil
 				continue
 			}
-			m.fail(err)
+			m.handleError(err)
 		}
 	}
 }
 
-// record adds path to the pending batch and restarts the coalescing timer.
-func (m *Monitor) record(path string) {
+// record adds the event path and its operations to the pending batch and
+// restarts the coalescing timer.
+func (m *Monitor) record(ev fsnotify.Event) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return
 	}
-	if len(m.pending) == 0 {
+	m.beginLocked()
+	m.pending[ev.Name] |= ev.Op
+	m.scheduleLocked()
+}
+
+// handleError reacts to a watcher failure. An overflow means that events were
+// lost, so the scope is rescanned instead of forwarding the failure; any other
+// failure is reported without changing the generation.
+func (m *Monitor) handleError(err error) {
+	if errors.Is(err, fsnotify.ErrEventOverflow) {
+		m.scheduleRescan()
+		return
+	}
+	m.fail(err)
+}
+
+// scheduleRescan marks a rescan for the next flush and coalesces it with the
+// events that are still pending.
+func (m *Monitor) scheduleRescan() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return
+	}
+	m.beginLocked()
+	m.rescan = true
+	m.scheduleLocked()
+}
+
+// beginLocked starts a new coalescing batch when none is pending.
+func (m *Monitor) beginLocked() {
+	if len(m.pending) == 0 && !m.rescan {
 		m.first = time.Now()
 	}
-	m.pending[path] = struct{}{}
+}
 
+// scheduleLocked stops a running batch after the quiet period, or at the
+// latest when the batch reaches its maximum age.
+func (m *Monitor) scheduleLocked() {
 	delay := coalesceQuiet
 	if remaining := coalesceMax - time.Since(m.first); remaining < delay {
 		delay = remaining
@@ -227,34 +267,68 @@ func (m *Monitor) record(path string) {
 
 // flush applies the pending batch: it keeps the recursive registration in step
 // with the file system, then advances the generation of every affected target
-// once and notifies its subscribers.
+// once and hands its subscribers one update carrying that generation and the
+// registration errors of the batch.
 func (m *Monitor) flush() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed || len(m.pending) == 0 {
+	if m.closed || (len(m.pending) == 0 && !m.rescan) {
 		return
 	}
 	batch := m.pending
-	m.pending = map[string]struct{}{}
+	rescan := m.rescan
+	m.pending = map[string]fsnotify.Op{}
+	m.rescan = false
 	m.timer = nil
 	m.first = time.Time{}
 
-	affected := m.attributeLocked(batch)
-	for path := range batch {
-		m.syncLocked(path, affected)
+	errs := map[string]error{}
+	var affected map[string]*targetState
+	if rescan {
+		affected = m.allTargetsLocked()
+		m.rescanLocked(errs)
+	} else {
+		affected = m.attributeLocked(batch)
+		for path, op := range batch {
+			// fsnotify drops the watch of a removed or renamed directory
+			// itself; the bookkeeping follows here so that a directory
+			// created at the same path is registered afresh.
+			if op&(fsnotify.Remove|fsnotify.Rename) != 0 && m.watched[path] > 0 {
+				m.pruneLocked(path, errs)
+			}
+		}
+		for path := range batch {
+			m.syncLocked(path, affected, errs)
+		}
 	}
 	for key, t := range affected {
 		m.generations[key]++
-		update := Update{Generation: m.generations[key]}
-		for s := range t.subs {
-			s.send(update)
+		m.publishLocked(t, m.generations[key], errs[key])
+	}
+}
+
+// rescanLocked rebuilds the registrations of every target from the file
+// system. Lost events leave registrations missing for directories that appeared
+// and pointing at directories that were replaced, so every registration is
+// released and the current scope is registered again.
+func (m *Monitor) rescanLocked(errs map[string]error) {
+	keys := make([]string, 0, len(m.targets))
+	for key := range m.targets {
+		keys = append(keys, key)
+	}
+	for _, key := range keys {
+		m.releaseTargetLocked(m.targets[key])
+	}
+	for _, key := range keys {
+		if err := m.registerLocked(m.targets[key]); err != nil {
+			recordErr(errs, key, err)
 		}
 	}
 }
 
 // attributeLocked maps the batch to the targets whose scope contains an event
 // path.
-func (m *Monitor) attributeLocked(batch map[string]struct{}) map[string]*targetState {
+func (m *Monitor) attributeLocked(batch map[string]fsnotify.Op) map[string]*targetState {
 	affected := make(map[string]*targetState, len(m.targets))
 	for _, t := range m.targets {
 		for path := range batch {
@@ -267,13 +341,33 @@ func (m *Monitor) attributeLocked(batch map[string]struct{}) map[string]*targetS
 	return affected
 }
 
+// allTargetsLocked returns every target; the shared watcher makes a rescan
+// touch all of them.
+func (m *Monitor) allTargetsLocked() map[string]*targetState {
+	affected := make(map[string]*targetState, len(m.targets))
+	for key, t := range m.targets {
+		affected[key] = t
+	}
+	return affected
+}
+
+// recordErr keeps the first registration error of a target for the update of
+// the current flush and joins later ones.
+func recordErr(errs map[string]error, key string, err error) {
+	if previous, ok := errs[key]; ok {
+		errs[key] = errors.Join(previous, err)
+		return
+	}
+	errs[key] = err
+}
+
 // syncLocked keeps registrations in step with path: a directory that appeared
 // is registered recursively, and a directory that disappeared is released.
-func (m *Monitor) syncLocked(path string, affected map[string]*targetState) {
+func (m *Monitor) syncLocked(path string, affected map[string]*targetState, errs map[string]error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			m.pruneLocked(path)
+			m.pruneLocked(path, errs)
 		}
 		return
 	}
@@ -285,7 +379,7 @@ func (m *Monitor) syncLocked(path string, affected map[string]*targetState) {
 			continue
 		}
 		if err := m.addTreeLocked(t, path); err != nil {
-			m.notifyLocked(t, err)
+			recordErr(errs, t.key, err)
 		}
 	}
 }
@@ -293,14 +387,14 @@ func (m *Monitor) syncLocked(path string, affected map[string]*targetState) {
 // pruneLocked releases path and everything below it. fsnotify drops watches of
 // removed directories on its own; the bookkeeping must follow so that a
 // directory created again later is registered afresh.
-func (m *Monitor) pruneLocked(path string) {
+func (m *Monitor) pruneLocked(path string, errs map[string]error) {
 	prefix := path + string(filepath.Separator)
 	for watched := range m.watched {
 		if watched != path && !strings.HasPrefix(watched, prefix) {
 			continue
 		}
 		for _, t := range m.targets {
-			m.removePathLocked(t, watched)
+			m.removePathLocked(t, watched, errs)
 		}
 	}
 }
@@ -333,12 +427,14 @@ func (m *Monitor) fail(err error) {
 		return
 	}
 	for _, t := range m.targets {
-		m.notifyLocked(t, err)
+		m.publishLocked(t, m.generations[t.key], err)
 	}
 }
 
-func (m *Monitor) notifyLocked(t *targetState, err error) {
-	update := Update{Generation: m.generations[t.key], Err: err}
+// publishLocked hands the current generation and an optional error to the
+// subscribers of a target.
+func (m *Monitor) publishLocked(t *targetState, generation uint64, err error) {
+	update := Update{Generation: generation, Err: err}
 	for s := range t.subs {
 		s.send(update)
 	}
@@ -349,30 +445,19 @@ func (m *Monitor) notifyLocked(t *targetState, err error) {
 // directories themselves are watched so that atomic replacement of HEAD, the
 // index, and packed-refs is seen.
 func (m *Monitor) registerLocked(t *targetState) error {
-	if t.spec.Bare {
-		return m.addTreeLocked(t, t.spec.Root)
-	}
-	if err := m.addTreeLocked(t, t.spec.Root); err != nil {
-		return err
-	}
-	if err := m.addPathLocked(t, t.spec.GitDir); err != nil {
-		return err
-	}
-	if err := m.addPathLocked(t, t.spec.CommonDir); err != nil {
-		return err
-	}
-	// A worktree-local refs directory may be absent until it is first used;
-	// creating it below the watched git directory registers it again.
-	refs := []string{
-		filepath.Join(t.spec.GitDir, "refs"),
-		filepath.Join(t.spec.CommonDir, "refs"),
-	}
-	for _, dir := range refs {
-		if err := m.addTreeLocked(t, dir); err != nil {
-			return err
+	var errs []error
+	for _, entry := range t.scope() {
+		var err error
+		if entry.tree {
+			err = m.addTreeLocked(t, entry.path)
+		} else {
+			err = m.addPathLocked(t, entry.path)
+		}
+		if err != nil {
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // addTreeLocked registers dir and all directories below it, skipping git
@@ -415,7 +500,7 @@ func (m *Monitor) addPathLocked(t *targetState, path string) error {
 	return nil
 }
 
-func (m *Monitor) removePathLocked(t *targetState, path string) {
+func (m *Monitor) removePathLocked(t *targetState, path string, errs map[string]error) {
 	if _, ok := t.paths[path]; !ok {
 		return
 	}
@@ -426,14 +511,45 @@ func (m *Monitor) removePathLocked(t *targetState, path string) {
 	}
 	delete(m.watched, path)
 	err := m.watcher.Remove(path)
-	if err != nil && !errors.Is(err, fsnotify.ErrNonExistentWatch) && !errors.Is(err, fsnotify.ErrClosed) {
-		m.notifyLocked(t, err)
+	if err == nil || errors.Is(err, fsnotify.ErrNonExistentWatch) || errors.Is(err, fsnotify.ErrClosed) {
+		return
 	}
+	if errs == nil {
+		m.publishLocked(t, m.generations[t.key], err)
+		return
+	}
+	recordErr(errs, t.key, err)
 }
 
 func (m *Monitor) releaseTargetLocked(t *targetState) {
 	for path := range t.paths {
-		m.removePathLocked(t, path)
+		m.removePathLocked(t, path, nil)
+	}
+}
+
+// scopeEntry is one path of a target's watch scope.
+type scopeEntry struct {
+	path string
+	tree bool // register the directory and all directories below it
+}
+
+// scope lists the paths a target watches. The worktree root, the
+// worktree-local refs, and the shared refs are watched recursively; the git
+// directories themselves are watched so that atomic replacement of HEAD, the
+// index, and packed-refs is seen.
+func (t *targetState) scope() []scopeEntry {
+	if t.spec.Bare {
+		return []scopeEntry{{path: t.spec.Root, tree: true}}
+	}
+	return []scopeEntry{
+		{path: t.spec.Root, tree: true},
+		{path: t.spec.GitDir},
+		{path: t.spec.CommonDir},
+		// A worktree-local refs directory may be absent until it is first
+		// used; creating it below the watched git directory registers it
+		// again.
+		{path: filepath.Join(t.spec.GitDir, "refs"), tree: true},
+		{path: filepath.Join(t.spec.CommonDir, "refs"), tree: true},
 	}
 }
 

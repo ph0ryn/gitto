@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/fsnotify/fsnotify"
 )
 
 // fixture is a real repository created with the system Git.
@@ -97,6 +99,183 @@ func TestMonitorWatchesRecursiveAndMovedDirectories(t *testing.T) {
 	}
 	if got := waitGeneration(t, updates, 3); got != 3 {
 		t.Fatalf("generation after write in moved directory = %d, want 3", got)
+	}
+}
+
+func TestMonitorReregistersReplacedDirectory(t *testing.T) {
+	repo := newWorktreeFixture(t)
+	dir := filepath.Join(repo.root, "dir")
+	file := filepath.Join(dir, "sub", "file.txt")
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatalf("create directory: %v", err)
+	}
+	if err := os.WriteFile(file, []byte("before"), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	m := newTestMonitor(t)
+	target := repo.target()
+	updates, cancel, err := m.Subscribe(target)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer cancel()
+
+	// Replace a watched directory with a new one at the same path inside one
+	// coalescing interval: the removal and the creation arrive as one batch.
+	if err := os.Rename(dir, filepath.Join(repo.root, "retired")); err != nil {
+		t.Fatalf("rename directory away: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatalf("recreate directory: %v", err)
+	}
+	if err := os.WriteFile(file, []byte("after"), 0o644); err != nil {
+		t.Fatalf("write recreated file: %v", err)
+	}
+	waitGeneration(t, updates, 1)
+	time.Sleep(4 * coalesceQuiet)
+	settled := m.Generation(target)
+
+	// The replacement is watched, so a later write below the same path is
+	// reported without subscribing again.
+	if err := os.WriteFile(file, []byte("again"), 0o644); err != nil {
+		t.Fatalf("update recreated file: %v", err)
+	}
+	if got := waitGeneration(t, updates, settled+1); got < settled+1 {
+		t.Fatalf("generation after write in replaced directory = %d, want at least %d", got, settled+1)
+	}
+}
+
+func TestMonitorReregistersDirectoryMovedIn(t *testing.T) {
+	repo := newWorktreeFixture(t)
+	dir := filepath.Join(repo.root, "dir")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatalf("create directory: %v", err)
+	}
+	staging := filepath.Join(repo.base, "staging")
+	if err := os.MkdirAll(filepath.Join(staging, "deeper"), 0o755); err != nil {
+		t.Fatalf("create staging directory: %v", err)
+	}
+	file := filepath.Join(dir, "deeper", "file.txt")
+	if err := os.WriteFile(filepath.Join(staging, "deeper", "file.txt"), []byte("before"), 0o644); err != nil {
+		t.Fatalf("write staging file: %v", err)
+	}
+
+	m := newTestMonitor(t)
+	target := repo.target()
+	updates, cancel, err := m.Subscribe(target)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer cancel()
+
+	// Replace a watched directory with one moved in from outside inside one
+	// coalescing interval: the events of the removal and the move arrive as one
+	// batch.
+	if err := os.Rename(dir, filepath.Join(repo.root, "retired")); err != nil {
+		t.Fatalf("rename directory away: %v", err)
+	}
+	if err := os.Rename(staging, dir); err != nil {
+		t.Fatalf("move directory in: %v", err)
+	}
+	waitGeneration(t, updates, 1)
+	time.Sleep(4 * coalesceQuiet)
+	settled := m.Generation(target)
+
+	// The moved-in tree is watched without subscribing again.
+	if err := os.WriteFile(file, []byte("after"), 0o644); err != nil {
+		t.Fatalf("update moved-in file: %v", err)
+	}
+	if got := waitGeneration(t, updates, settled+1); got < settled+1 {
+		t.Fatalf("generation after write in moved-in directory = %d, want at least %d", got, settled+1)
+	}
+}
+
+func TestMonitorRescanRecoversLostRegistrations(t *testing.T) {
+	repo := newWorktreeFixture(t)
+	nested := filepath.Join(repo.root, "nested")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatalf("create nested directory: %v", err)
+	}
+
+	m := newTestMonitor(t)
+	target := repo.target()
+	updates, cancel, err := m.Subscribe(target)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer cancel()
+
+	// Withdraw the registration of a watched directory behind the monitor's
+	// back, the way an event queue overflow leaves it: the monitor still counts
+	// the path as watched, but the file system changes below it are lost.
+	m.mu.Lock()
+	err = m.watcher.Remove(nested)
+	m.mu.Unlock()
+	if err != nil {
+		t.Fatalf("remove watch: %v", err)
+	}
+
+	lost := filepath.Join(nested, "lost")
+	if err := os.MkdirAll(lost, 0o755); err != nil {
+		t.Fatalf("create lost directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(lost, "file.txt"), []byte("one"), 0o644); err != nil {
+		t.Fatalf("write lost file: %v", err)
+	}
+	time.Sleep(4 * coalesceQuiet)
+	if got := m.Generation(target); got != 0 {
+		t.Fatalf("generation after an unseen change = %d, want 0", got)
+	}
+
+	// An overflow makes the monitor rescan the scope and report a generation
+	// so that viewers refresh.
+	m.handleError(fsnotify.ErrEventOverflow)
+	if got := waitGeneration(t, updates, 1); got != 1 {
+		t.Fatalf("generation after overflow = %d, want 1", got)
+	}
+
+	// The rescan restored the registration of the directory that appeared
+	// while the events were lost.
+	if err := os.WriteFile(filepath.Join(lost, "file.txt"), []byte("two"), 0o644); err != nil {
+		t.Fatalf("update lost file: %v", err)
+	}
+	if got := waitGeneration(t, updates, 2); got != 2 {
+		t.Fatalf("generation after write below the lost directory = %d, want 2", got)
+	}
+}
+
+func TestMonitorReportsRegistrationErrorWithGeneration(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("directory permissions do not apply to root")
+	}
+	repo := newWorktreeFixture(t)
+
+	m := newTestMonitor(t)
+	target := repo.target()
+	updates, cancel, err := m.Subscribe(target)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer cancel()
+	before := m.Generation(target)
+
+	// A directory that cannot be read fails the recursive registration of the
+	// directory it appears in.
+	unreadable := filepath.Join(repo.root, "unreadable")
+	if err := os.Mkdir(unreadable, 0o000); err != nil {
+		t.Fatalf("create unreadable directory: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o755) })
+
+	// The registration error and the generation it happened at arrive as one
+	// update, so a newer update cannot hide the failure.
+	update := waitUpdate(t, updates, before+1)
+	if update.Err == nil {
+		t.Fatal("registration error was not reported with the generation")
+	}
+	if update.Generation != before+1 {
+		t.Fatalf("generation with registration error = %d, want %d", update.Generation, before+1)
 	}
 }
 
@@ -500,6 +679,16 @@ func atomicWrite(t *testing.T, path, content string) {
 // waitGeneration reads updates until one reaches want.
 func waitGeneration(t *testing.T, updates <-chan Update, want uint64) uint64 {
 	t.Helper()
+	update := waitUpdate(t, updates, want)
+	if update.Err != nil {
+		t.Fatalf("watch error: %v", update.Err)
+	}
+	return update.Generation
+}
+
+// waitUpdate reads updates until one reaches want.
+func waitUpdate(t *testing.T, updates <-chan Update, want uint64) Update {
+	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		remaining := time.Until(deadline)
@@ -511,11 +700,8 @@ func waitGeneration(t *testing.T, updates <-chan Update, want uint64) uint64 {
 			if !ok {
 				t.Fatalf("subscription ended before generation %d", want)
 			}
-			if update.Err != nil {
-				t.Fatalf("watch error: %v", update.Err)
-			}
 			if update.Generation >= want {
-				return update.Generation
+				return update
 			}
 		case <-time.After(remaining):
 			t.Fatalf("timed out waiting for generation %d", want)
