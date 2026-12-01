@@ -162,6 +162,9 @@ async fn watch_repository_changes(
         tokio::time::Instant::now() + CHANGE_POLL_INTERVAL,
         CHANGE_POLL_INTERVAL,
     );
+    // Poll once per interval instead of replaying the ticks missed while `git status` ran,
+    // so a slow large repository never fires a burst of back-to-back polls.
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = sender.closed() => {
@@ -354,7 +357,7 @@ async fn register(
 ) -> Response {
     let Json(input) = match input {
         Ok(input) => input,
-        Err(error) => return Failure(StatusCode::BAD_REQUEST, error.body_text()).into_response(),
+        Err(error) => return Failure(error.status(), error.body_text()).into_response(),
     };
     if !input.path.is_absolute() {
         return Failure(
@@ -452,22 +455,21 @@ async fn events(
 ) -> Result<Response, Failure> {
     // Subscribe before mutating so a concurrent close cannot be missed.
     let closed = state.closed.subscribe();
-    let path = state
-        .mutate({
-            let id = id.clone();
-            move |sessions| {
-                sessions
-                    .registry
-                    .open_session(&id, Instant::now())
-                    .map_err(Failure::from)?;
-                sessions.registry.repository(&id).map_err(Failure::from)
-            }
-        })
-        .await?;
+    let path = state.lock().await?.registry.repository(&id)?;
     // Subscribe to the repository's shared watcher before answering so a repository edited
     // right after the stream opens still produces a change event.
     let versions = state.watchers.subscribe(&id, &path).await;
     let (sender, receiver) = mpsc::channel(16);
+    // Take the connection slot last: nothing awaits between the increment and the spawn, so
+    // a request dropped before this point cannot leave a slot that keeps the server alive.
+    // `open_session` only touches in-memory state, so it needs no blocking-pool mutation.
+    {
+        let mut sessions = state.lock().await?;
+        sessions
+            .registry
+            .open_session(&id, Instant::now())
+            .map_err(Failure::from)?;
+    }
     tokio::spawn(stream_repository_events(
         state, id, versions, closed, sender,
     ));
@@ -497,6 +499,9 @@ async fn stream_repository_events(
         tokio::time::Instant::now() + SESSION_REFRESH_INTERVAL,
         SESSION_REFRESH_INTERVAL,
     );
+    // A stream that missed refreshes while the runtime was busy re-arms from now instead of
+    // replaying every missed tick.
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The version is sent on connect too, so a client that reconnects learns about the
     // changes it missed. `snapshot` marks it as the starting state, not a change event.
     let mut version = versions.borrow_and_update().clone();
@@ -1250,7 +1255,12 @@ mod tests {
     #[tokio::test]
     async fn registration_rejects_malformed_and_relative_paths_as_json() {
         let fixture = TestApp::new();
-        for body in [r#"{"path":"relative"}"#, "{}", "invalid"] {
+        for (body, expected) in [
+            (r#"{"path":"relative"}"#, StatusCode::BAD_REQUEST),
+            // Valid JSON that does not fit the registration shape.
+            ("{}", StatusCode::UNPROCESSABLE_ENTITY),
+            ("invalid", StatusCode::BAD_REQUEST),
+        ] {
             let response = fixture
                 .request(
                     "POST",
@@ -1262,9 +1272,20 @@ mod tests {
                     body,
                 )
                 .await;
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.status(), expected);
             assert!(json(response).await["error"].is_string());
         }
+        // The extractor's own status survives, so a missing JSON content type is a 415.
+        let response = fixture
+            .request(
+                "POST",
+                "/_gitto/repos",
+                &[("Authorization", "Bearer test-secret")],
+                r#"{"path":"/tmp"}"#,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert!(json(response).await["error"].is_string());
     }
 
     #[tokio::test]

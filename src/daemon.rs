@@ -600,6 +600,18 @@ async fn request_shutdown(client: &ControlClient) -> std::result::Result<(), Con
         .map(|_| ())
 }
 
+/// Turn the PID published in the runtime metadata into a signal target, refusing the
+/// values that would reach more processes than that one server: PID 0 signals the
+/// caller's whole process group, and a value above `pid_t::MAX` wraps to a negative PID,
+/// where `-1` signals every process the user owns.
+#[cfg(unix)]
+fn signal_pid(pid: u32) -> Result<libc::pid_t> {
+    if pid <= 1 || pid > libc::pid_t::MAX as u32 {
+        return Err("Invalid private gitto runtime metadata".into());
+    }
+    Ok(libc::pid_t::try_from(pid)?)
+}
+
 /// Stop a server that cannot answer HTTP any more: signal the PID published in the
 /// private runtime metadata and wait until the process lock is released.
 async fn terminate_hung_server(files: &ServerFiles, port: u16) -> Result<()> {
@@ -620,9 +632,10 @@ async fn terminate_hung_server(files: &ServerFiles, port: u16) -> Result<()> {
         if metadata.pid == std::process::id() {
             return Err("The runtime metadata points at this process".into());
         }
+        let pid = signal_pid(metadata.pid)?;
         // SAFETY: kill only delivers a signal to the PID published by the server itself
         // inside its private cache directory.
-        if unsafe { libc::kill(metadata.pid as libc::pid_t, libc::SIGTERM) } != 0 {
+        if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
             return Err(io::Error::last_os_error().into());
         }
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -767,7 +780,7 @@ pub async fn run(cli: Cli) -> Result<()> {
     let registration = register(&files, cli.port, path).await?;
     drop(startup);
     let url = registration_url(cli.port, &registration.id);
-    println!("gitto: {url}");
+    writeln!(io::stdout().lock(), "gitto: {url}")?;
     if !cli.no_open
         && let Err(error) = webbrowser::open(&url)
     {
@@ -1274,6 +1287,23 @@ mod tests {
             conflict(47319, "unknown listener")
                 .to_string()
                 .contains("Use --port <port>")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pid_validation_refuses_values_that_signal_more_than_one_process() {
+        for pid in [0, 1, libc::pid_t::MAX as u32 + 1, u32::MAX] {
+            let error = signal_pid(pid).unwrap_err().to_string();
+            assert!(
+                error.contains("Invalid private gitto runtime metadata"),
+                "{error}"
+            );
+        }
+        assert_eq!(signal_pid(2).unwrap(), 2);
+        assert_eq!(
+            signal_pid(libc::pid_t::MAX as u32).unwrap(),
+            libc::pid_t::MAX
         );
     }
 
