@@ -66,4 +66,4 @@ HMR では Vite 開発サーバーが `/r/<ID>/api` を `http://127.0.0.1:47319`
 
 4. 表示された URL のポートを `47319` から `5173` に変えてブラウザーで開く（`http://127.0.0.1:5173/r/<ID>/`）。
 
-- デーモンの登録一覧・ランタイムメタデータ・ログ・Unix socket は `$TMPDIR/gitto-<uid>/` に置かれる。`--kill` はこの private socket を介して単一のデーモンを停止する。
+- デーモンの登録一覧・ログ・Unix socket は、OS がユーザーごとに用意するランタイム名前空間（`gitto-<uid>/`）に置かれる。ルートは macOS では confstr(3) のユーザー別一時ディレクトリ、Linux では `$XDG_RUNTIME_DIR`・`/run/user/<uid>`・`/tmp` の順で選ばれ、`TMPDIR` には依存しない。`--kill` はこの private socket を介して単一のデーモンを停止する。

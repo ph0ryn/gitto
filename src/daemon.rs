@@ -1,5 +1,5 @@
-//! The CLI side of the shared daemon: the private per-user cache, the Unix-socket control
-//! client, daemon startup, and bounded shutdown.
+//! The CLI side of the shared daemon: the stable per-user runtime namespace, the private
+//! Unix-socket control client, daemon startup, and bounded shutdown.
 //!
 //! One daemon serves every repository of the current user. Its control surface is a private
 //! Unix socket inside a `0700` directory, so no token or HTTP authorization is needed: only
@@ -15,7 +15,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::{Deserialize, Serialize};
 use tokio::{
     io::BufReader,
     net::{UnixListener, UnixStream},
@@ -39,13 +38,15 @@ const CHILD_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest private socket path accepted: Linux allows 107 bytes and macOS 103, so stay
 /// below both instead of failing at `bind` with an opaque error.
 const MAX_SOCKET_PATH: usize = 100;
+/// The per-user directory name inside a runtime root. The numeric user keeps two effective
+/// users apart when they share a world-writable root such as `/tmp`.
+const NAMESPACE_PREFIX: &str = "gitto-";
 
-/// The files of the current user's private daemon cache.
+/// The files of the current user's private daemon runtime.
 #[derive(Clone, Debug)]
 pub struct DaemonFiles {
     pub directory: PathBuf,
     pub registry: PathBuf,
-    pub metadata: PathBuf,
     pub socket: PathBuf,
     pub log: PathBuf,
 }
@@ -54,7 +55,6 @@ impl DaemonFiles {
     pub(crate) fn in_directory(directory: PathBuf) -> Self {
         Self {
             registry: directory.join("registry.json"),
-            metadata: directory.join("daemon.json"),
             socket: directory.join("daemon.sock"),
             log: directory.join("server.log"),
             directory,
@@ -67,62 +67,140 @@ pub struct CacheLock {
     _file: File,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RuntimeMetadata {
-    protocol: u32,
-    version: String,
-    port: u16,
-    pid: u32,
-}
-
-fn cache_namespace(temporary: &Path) -> io::Result<PathBuf> {
-    if !temporary.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "The temporary directory must be an absolute path; set TMPDIR to an absolute path",
-        ));
-    }
-    // A shared temporary root such as /tmp needs a separate private namespace per user.
+fn effective_user() -> u32 {
     #[cfg(unix)]
     // SAFETY: geteuid has no preconditions or memory effects.
-    let namespace = format!("gitto-{}", unsafe { libc::geteuid() });
+    let user = unsafe { libc::geteuid() };
     #[cfg(not(unix))]
-    let namespace = "gitto".to_owned();
-    Ok(temporary.join(namespace))
+    let user = 0;
+    user
 }
 
-/// Create the private cache directory for the shared daemon.
+fn namespace_name() -> String {
+    format!("{NAMESPACE_PREFIX}{}", effective_user())
+}
+
+/// The per-user temporary directory the system chose, independently of `TMPDIR`.
+#[cfg(target_os = "macos")]
+fn darwin_user_temp_directory() -> Option<PathBuf> {
+    // `_CS_DARWIN_USER_TEMP_DIR` names the per-user temporary directory from confstr(3); it is
+    // stable for the login session and is not derived from the caller's environment.
+    let length = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, std::ptr::null_mut(), 0) };
+    if length == 0 {
+        return None;
+    }
+    let mut buffer = vec![0_u8; length];
+    let written = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    if written == 0 || written > length {
+        return None;
+    }
+    // confstr returns the size including the trailing NUL.
+    let path = std::str::from_utf8(buffer.get(..written.checked_sub(1)?)?).ok()?;
+    let path = PathBuf::from(path);
+    path.is_absolute().then_some(path)
+}
+
+/// Runtime roots in preference order. Every candidate is stable for the effective user and
+/// none of them derives from `TMPDIR`, so two invocations with different temporary
+/// directories (or different `--port` values) always meet in the same namespace.
+fn runtime_root_candidates() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut roots = Vec::new();
+        if let Some(directory) = darwin_user_temp_directory() {
+            roots.push(directory);
+        }
+        roots.push(PathBuf::from("/tmp"));
+        roots
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut roots = Vec::new();
+        if let Some(directory) = std::env::var_os("XDG_RUNTIME_DIR") {
+            roots.push(PathBuf::from(directory));
+        }
+        roots.push(PathBuf::from(format!("/run/user/{}", effective_user())));
+        // A per-user namespace under a world-writable root still cannot be entered by another
+        // user once it is created with 0700 and verified to be owned by the current user.
+        roots.push(PathBuf::from("/tmp"));
+    }
+}
+
+fn usable_runtime_root(root: &Path) -> bool {
+    root.is_absolute() && fs::metadata(root).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// The stable runtime root for the effective user. Choosing it creates nothing, so read-only
+/// commands never leave a runtime directory behind.
+fn runtime_root() -> io::Result<PathBuf> {
+    let mut rejected = Vec::new();
+    for root in runtime_root_candidates() {
+        if !usable_runtime_root(&root) {
+            rejected.push(format!("{} is not a directory", root.display()));
+            continue;
+        }
+        let socket = root.join(namespace_name()).join("daemon.sock");
+        if let Err(error) = check_socket_path(&socket) {
+            rejected.push(error.to_string());
+            continue;
+        }
+        return Ok(root);
+    }
+    Err(io::Error::other(format!(
+        "No usable per-user runtime directory for the gitto daemon: {}",
+        rejected.join("; ")
+    )))
+}
+
+/// Create the private runtime namespace of the current user.
 pub fn daemon_files() -> io::Result<DaemonFiles> {
-    daemon_files_in(std::env::temp_dir())
+    daemon_files_in(runtime_root()?)
 }
 
-fn daemon_files_in(temporary: PathBuf) -> io::Result<DaemonFiles> {
-    let directory = cache_namespace(&temporary)?;
-    let files = DaemonFiles::in_directory(directory);
-    // Fail before a daemon is spawned or a cache is created: an unusable socket path cannot
-    // be fixed by retrying.
+fn daemon_files_in(runtime_root: PathBuf) -> io::Result<DaemonFiles> {
+    if !runtime_root.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "The gitto runtime directory must be an absolute path",
+        ));
+    }
+    let files = DaemonFiles::in_directory(runtime_root.join(namespace_name()));
+    // Fail before a daemon is spawned or a directory is created: an unusable socket path
+    // cannot be fixed by retrying.
     check_socket_path(&files.socket)?;
     fs::create_dir_all(&files.directory)?;
     private_directory(&files.directory)?;
     Ok(files)
 }
 
-/// Open the cache directory without creating anything. `--list` and `--kill` must not leave a
-/// private cache behind for a user who never ran a daemon.
+/// Open the runtime namespace without creating anything. `--list` and `--kill` must not leave
+/// a runtime directory behind for a user who never ran a daemon.
 fn existing_daemon_files() -> io::Result<Option<DaemonFiles>> {
-    let temporary = std::env::temp_dir();
-    existing_daemon_files_in(&temporary)
+    for root in runtime_root_candidates() {
+        if !usable_runtime_root(&root) {
+            continue;
+        }
+        if let Some(files) = existing_daemon_files_in(&root)? {
+            return Ok(Some(files));
+        }
+    }
+    Ok(None)
 }
 
-fn existing_daemon_files_in(temporary: &Path) -> io::Result<Option<DaemonFiles>> {
-    let directory = cache_namespace(temporary)?;
+fn existing_daemon_files_in(runtime_root: &Path) -> io::Result<Option<DaemonFiles>> {
+    let directory = runtime_root.join(namespace_name());
     match fs::symlink_metadata(&directory) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "The gitto cache must be a directory, not a symbolic link",
+                "The gitto runtime namespace must be a directory, not a symbolic link",
             ));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -137,7 +215,7 @@ fn private_directory(path: &Path) -> io::Result<()> {
     if !metadata.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "The gitto cache must be a directory, not a symbolic link",
+            "The gitto runtime namespace must be a directory, not a symbolic link",
         ));
     }
     #[cfg(unix)]
@@ -147,7 +225,7 @@ fn private_directory(path: &Path) -> io::Result<()> {
         if metadata.uid() != unsafe { libc::geteuid() } {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "The gitto cache must be owned by the current user",
+                "The gitto runtime namespace must be owned by the current user",
             ));
         }
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
@@ -171,7 +249,7 @@ fn private_file(path: &Path, append: bool) -> io::Result<File> {
         if file.metadata()?.uid() != unsafe { libc::geteuid() } {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "Gitto cache files must be owned by the current user",
+                "Gitto runtime files must be owned by the current user",
             ));
         }
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -179,7 +257,7 @@ fn private_file(path: &Path, append: bool) -> io::Result<File> {
     Ok(file)
 }
 
-/// Try to become the one daemon of this user. `None` means another process owns the cache.
+/// Try to become the one daemon of this user. `None` means another process owns the runtime.
 pub fn daemon_lock(files: &DaemonFiles) -> io::Result<Option<CacheLock>> {
     let file = private_file(&files.directory.join("daemon.lock"), false)?;
     match file.try_lock() {
@@ -189,7 +267,7 @@ pub fn daemon_lock(files: &DaemonFiles) -> io::Result<Option<CacheLock>> {
     }
 }
 
-/// Whether a live process currently holds the private cache.
+/// Whether a live process currently holds the private runtime.
 fn lock_is_held(files: &DaemonFiles) -> io::Result<bool> {
     Ok(daemon_lock(files)?.is_none())
 }
@@ -233,80 +311,22 @@ fn lock_startup(file: File, timeout: Duration) -> io::Result<CacheLock> {
     }
 }
 
-fn write_metadata(files: &DaemonFiles, port: u16) -> Result<()> {
-    let metadata = RuntimeMetadata {
-        protocol: PROTOCOL,
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-        port,
-        pid: std::process::id(),
-    };
-    let temporary = files.directory.join("daemon.json.tmp");
-    let mut file = private_file(&temporary, false)?;
-    file.set_len(0)?;
-    serde_json::to_writer(&mut file, &metadata)?;
-    file.sync_all()?;
-    fs::rename(temporary, &files.metadata)?;
-    Ok(())
-}
-
-/// Publish the runtime metadata of this daemon. The caller holds the daemon lock, so the
-/// published PID is the process that owns the cache.
-pub fn publish_metadata(files: &DaemonFiles, port: u16) -> Result<()> {
-    write_metadata(files, port)
-}
-
-/// Republish the runtime metadata when temporary-directory cleanup removed or corrupted it.
-/// The running daemon is the only publisher, so a later CLI would otherwise wait for metadata
-/// that can never appear again.
-pub fn ensure_metadata(files: &DaemonFiles, port: u16) -> Result<()> {
-    let current = match fs::read(&files.metadata) {
-        Ok(bytes) => serde_json::from_slice::<RuntimeMetadata>(&bytes).ok(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
-    if current.is_some_and(|metadata| {
-        metadata.protocol == PROTOCOL
-            && metadata.version == env!("CARGO_PKG_VERSION")
-            && metadata.port == port
-            && metadata.pid == std::process::id()
-    }) {
-        return Ok(());
-    }
-    write_metadata(files, port)
-}
-
-fn read_metadata(files: &DaemonFiles) -> Result<Option<RuntimeMetadata>> {
-    match fs::read(&files.metadata) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// The port an already running daemon published, if it published one.
-pub fn running_port(files: &DaemonFiles) -> Option<u16> {
-    read_metadata(files)
-        .ok()
-        .flatten()
-        .map(|metadata| metadata.port)
-}
-
-/// Remove the control surface. Only the process holding the daemon lock may call this.
-pub fn remove_control_files(files: &DaemonFiles) {
+/// Remove the live control socket. Only the lock owner may unlink it, so a CLI can never
+/// remove an endpoint that a newer daemon just bound.
+pub fn remove_control_socket(files: &DaemonFiles, _owner: &CacheLock) {
     let _ = fs::remove_file(&files.socket);
-    let _ = fs::remove_file(&files.metadata);
 }
 
-/// A bound Unix socket that can be repaired after temporary-directory cleanup removed it.
+/// A bound Unix socket that can be repaired after the runtime directory was cleaned.
 pub struct ControlSocket {
     listener: UnixListener,
     path: PathBuf,
 }
 
 impl ControlSocket {
-    /// Bind the private control socket. The caller must hold the daemon lock: only then is an
-    /// existing path at this location a leftover that no live daemon serves.
-    pub fn bind(files: &DaemonFiles) -> io::Result<Self> {
+    /// Bind the private control socket. The lock owner is the only process allowed to replace
+    /// a leftover socket path, so a starting daemon cannot displace a live one.
+    pub fn bind(files: &DaemonFiles, _owner: &CacheLock) -> io::Result<Self> {
         check_socket_path(&files.socket)?;
         remove_stale_socket(&files.socket)?;
         Self::listen(files.socket.clone())
@@ -347,7 +367,7 @@ fn check_socket_path(path: &Path) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "The gitto control socket path is {length} bytes, but gitto keeps it under {MAX_SOCKET_PATH} bytes because Unix sockets limit the path length: {}. Set TMPDIR to a shorter absolute directory.",
+                "The gitto control socket path is {length} bytes, but gitto keeps it under {MAX_SOCKET_PATH} bytes because Unix sockets limit the path length: {}",
                 path.display()
             ),
         ));
@@ -433,6 +453,11 @@ async fn probe(files: &DaemonFiles) -> std::result::Result<Option<Health>, Contr
             "The gitto daemon sent an unexpected reply: {other:?}"
         ))),
     }
+}
+
+/// The listener port the live daemon reports, when it answers.
+pub async fn running_port(files: &DaemonFiles) -> Option<u16> {
+    probe(files).await.ok().flatten().map(|health| health.port)
 }
 
 fn validate_health(health: &Health) -> Result<()> {
@@ -567,12 +592,12 @@ async fn wait_until_ready(
 }
 
 /// Ask the daemon this process spawned to exit before forcing it. Only the child handle we own
-/// is signalled, so no unrelated process can be reached.
+/// is signalled: an unreaped child keeps its PID, so the signal cannot reach a reused number.
 async fn stop_child(child: &mut Child) -> io::Result<()> {
     if child.try_wait()?.is_some() {
         return Ok(());
     }
-    // SAFETY: the PID comes from a child handle owned by this process.
+    // SAFETY: the PID comes from a child handle owned by this process and not yet reaped.
     if unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -628,7 +653,7 @@ async fn stop_request(files: &DaemonFiles) -> Result<bool> {
             Ok(other) => {
                 return Err(format!("The gitto daemon sent an unexpected reply: {other:?}").into());
             }
-            // Offline, or a hung daemon that never answered; identity is checked below.
+            // Offline, or a daemon that never acknowledged; the caller reports either case.
             Err(_) => {}
         }
         if !lock_is_held(files)? || Instant::now() >= deadline {
@@ -638,105 +663,9 @@ async fn stop_request(files: &DaemonFiles) -> Result<bool> {
     }
 }
 
-/// Turn the PID published in the runtime metadata into a signal target, refusing the values
-/// that would reach more processes than that one daemon: PID 0 signals the caller's whole
-/// process group, and a value above `pid_t::MAX` wraps to a negative PID, where `-1` signals
-/// every process the user owns.
-#[cfg(unix)]
-fn signal_pid(pid: u32) -> Result<libc::pid_t> {
-    if pid <= 1 || pid > libc::pid_t::MAX as u32 {
-        return Err("Invalid private gitto runtime metadata".into());
-    }
-    Ok(libc::pid_t::try_from(pid)?)
-}
-
-/// Validate the fields of the runtime metadata that a stop signal may trust. Protocol and
-/// version are deliberately not compared: `--kill` is the only way to recover from an
-/// incompatible daemon that owns the cache.
-#[cfg(unix)]
-fn stop_target(metadata: &RuntimeMetadata) -> Result<libc::pid_t> {
-    if metadata.port == 0 {
-        return Err("Invalid private gitto runtime metadata".into());
-    }
-    if metadata.pid == std::process::id() {
-        return Err("The runtime metadata points at this process".into());
-    }
-    signal_pid(metadata.pid)
-}
-
-/// A published PID can outlive its daemon: after a crash the number can be reused by an
-/// unrelated process. Only signal a PID that still exists.
-#[cfg(unix)]
-fn process_exists(pid: libc::pid_t) -> io::Result<bool> {
-    // SAFETY: signal 0 checks existence and permission without delivering a signal.
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        return Ok(true);
-    }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::ESRCH) => Ok(false),
-        Some(libc::EPERM) => Ok(true),
-        _ => Err(error),
-    }
-}
-
-/// Stop a daemon that cannot answer control any more through the PID it published.
-///
-/// Identity: only the process holding the private cache lock publishes the metadata, and a new
-/// daemon clears the previous copy after taking the lock and before publishing its own. A held
-/// lock therefore proves that the published PID belongs to the live daemon, while a free lock
-/// can only be a crashed daemon whose PID may have been reused by an unrelated process.
-#[cfg(unix)]
-async fn signal_hung_daemon(files: &DaemonFiles) -> Result<()> {
-    signal_hung_daemon_with(files, STOP_TIMEOUT).await
-}
-
-#[cfg(unix)]
-async fn signal_hung_daemon_with(files: &DaemonFiles, timeout: Duration) -> Result<()> {
-    let Some(metadata) = read_metadata(files)? else {
-        return Err(
-            "The gitto daemon owns its private cache but never published its runtime metadata, so it cannot be signalled"
-                .into(),
-        );
-    };
-    let pid = stop_target(&metadata)?;
-    if !process_exists(pid)? {
-        return Err("The gitto daemon's published process is gone; retry gitto --kill".into());
-    }
-    if !lock_is_held(files)? {
-        return Err(
-            "No process holds the gitto cache lock, so the published PID may belong to an unrelated process and was not signalled"
-                .into(),
-        );
-    }
-    // SAFETY: the PID is only signalled after the private cache lock proved it is the daemon.
-    if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    if wait_for_lock_release(files, timeout).await? {
-        return Ok(());
-    }
-    // A daemon can keep the cache after SIGTERM (a signal handler that never resumes, or a
-    // stopped process). Escalate once: the lock is still held, so the published PID is still
-    // the daemon and an unrelated process cannot have reused it.
-    if !lock_is_held(files)? || !process_exists(pid)? {
-        return Ok(());
-    }
-    eprintln!("gitto: the daemon did not exit after SIGTERM; killing it");
-    // SAFETY: the PID is the daemon proven by the private cache lock above.
-    if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-async fn signal_hung_daemon(_files: &DaemonFiles) -> Result<()> {
-    Err("Stopping an unresponsive gitto daemon requires Unix signals".into())
-}
-
-/// A daemon holds the private cache lock for its whole lifetime and releases it only after it
-/// drained and exited, so a released lock is the proof that a stop request finished.
+/// A daemon holds the private runtime lock for its whole lifetime and releases it only after it
+/// drained, removed its endpoints, and exited, so a released lock is the proof that a stop
+/// request finished.
 async fn wait_for_lock_release(files: &DaemonFiles, timeout: Duration) -> io::Result<bool> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -751,23 +680,23 @@ async fn wait_for_lock_release(files: &DaemonFiles, timeout: Duration) -> io::Re
     }
 }
 
-async fn finish_stop(files: &DaemonFiles) -> Result<()> {
-    if !wait_for_lock_release(files, STOP_TIMEOUT * 2).await? {
-        return Err("The gitto daemon did not exit after it was asked to stop.".into());
-    }
-    remove_control_files(files);
-    Ok(())
-}
-
+/// Stop the single shared daemon. The daemon owns its endpoints: the CLI only asks, then waits
+/// for the owner to release the lock after cleaning up. A daemon that cannot acknowledge the
+/// request is reported instead of being signalled by a numeric PID, which the kernel may have
+/// reused by the time the signal is sent.
 async fn stop_daemon(files: &DaemonFiles) -> Result<()> {
-    if stop_request(files).await? {
-        return finish_stop(files).await;
+    if !stop_request(files).await? {
+        return Err(if lock_is_held(files)? {
+            "The gitto daemon is running but did not acknowledge the shutdown request, so it was not stopped and no signal was sent. Retry when it has finished starting, or stop the process manually."
+        } else {
+            "No gitto daemon is running."
+        }
+        .into());
     }
-    if !lock_is_held(files)? {
-        return Err("No gitto daemon is running.".into());
+    if !wait_for_lock_release(files, STOP_TIMEOUT * 2).await? {
+        return Err("The gitto daemon acknowledged the shutdown request but did not exit.".into());
     }
-    signal_hung_daemon(files).await?;
-    finish_stop(files).await
+    Ok(())
 }
 
 fn registration_url(port: u16, id: &str) -> String {
@@ -856,8 +785,8 @@ mod tests {
         fn new() -> Self {
             use std::sync::atomic::{AtomicU64, Ordering};
             static NEXT: AtomicU64 = AtomicU64::new(0);
-            // Unix socket paths are limited to 103 bytes on macOS and a per-user `TMPDIR` can
-            // be long, so these tests use the short shared temporary directory instead.
+            // Unix socket paths are limited to 103 bytes on macOS, so these tests use the
+            // short shared temporary directory instead of a long per-user one.
             let path = Path::new("/tmp").join(format!(
                 "gitto-test-{}-{}",
                 std::process::id(),
@@ -867,7 +796,7 @@ mod tests {
             Self(path)
         }
 
-        /// The private per-user cache inside this temporary root.
+        /// The private per-user namespace inside this runtime root.
         fn files(&self) -> DaemonFiles {
             daemon_files_in(self.0.clone()).unwrap()
         }
@@ -899,8 +828,9 @@ mod tests {
         Arc<Mutex<Option<CacheLock>>>,
         tokio::task::JoinHandle<()>,
     ) {
-        let socket = ControlSocket::bind(files).unwrap();
-        let owner = Arc::new(Mutex::new(daemon_lock(files).unwrap()));
+        let lock = daemon_lock(files).unwrap().unwrap();
+        let socket = ControlSocket::bind(files, &lock).unwrap();
+        let owner = Arc::new(Mutex::new(Some(lock)));
         let health = test_health(port);
         let stopped = Arc::new(AtomicBool::new(false));
         let observed = stopped.clone();
@@ -973,95 +903,133 @@ mod tests {
         assert_eq!(output, b"No registered repositories.\n");
     }
 
-    #[test]
-    fn the_private_cache_holds_one_daemon_and_publishes_private_metadata() {
+    #[tokio::test]
+    async fn the_private_runtime_holds_one_daemon_with_private_files() {
         let root = TestRoot::new();
         let files = root.files();
         let guard = daemon_lock(&files).unwrap().unwrap();
         assert!(daemon_lock(&files).unwrap().is_none());
         assert!(lock_is_held(&files).unwrap());
-
-        publish_metadata(&files, 47319).unwrap();
-        let metadata: RuntimeMetadata =
-            serde_json::from_slice(&fs::read(&files.metadata).unwrap()).unwrap();
-        assert_eq!(metadata.protocol, PROTOCOL);
-        assert_eq!(metadata.port, 47319);
-        assert_eq!(metadata.pid, std::process::id());
+        let startup = startup_lock_with(&files, Duration::from_millis(100))
+            .await
+            .unwrap();
+        let socket = ControlSocket::bind(&files, &guard).unwrap();
         assert_eq!(
             fs::metadata(&files.directory).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        for path in [&files.metadata, &files.directory.join("daemon.lock")] {
+        for path in [
+            &files.socket,
+            &files.directory.join("daemon.lock"),
+            &files.directory.join("startup.lock"),
+        ] {
             assert_eq!(
                 fs::metadata(path).unwrap().permissions().mode() & 0o777,
                 0o600
             );
         }
+        drop(socket);
+        drop(startup);
+        remove_control_socket(&files, &guard);
+        assert!(!files.socket.exists());
         drop(guard);
         assert!(!lock_is_held(&files).unwrap());
     }
 
     #[test]
-    fn runtime_metadata_is_republished_only_when_missing_or_stale() {
-        let root = TestRoot::new();
-        let files = root.files();
-        let read = || -> RuntimeMetadata {
-            serde_json::from_slice(&fs::read(&files.metadata).unwrap()).unwrap()
-        };
-        ensure_metadata(&files, 47319).unwrap();
-        assert_eq!(read().port, 47319);
-        assert_eq!(read().pid, std::process::id());
-
-        // Matching metadata is left in place instead of being rewritten every tick.
-        {
-            use std::os::unix::fs::MetadataExt;
-            let inode = fs::metadata(&files.metadata).unwrap().ino();
-            ensure_metadata(&files, 47319).unwrap();
-            assert_eq!(fs::metadata(&files.metadata).unwrap().ino(), inode);
-        }
-
-        // Temporary-directory cleanup that removes the metadata is repaired.
-        fs::remove_file(&files.metadata).unwrap();
-        ensure_metadata(&files, 47319).unwrap();
-        assert_eq!(read().pid, std::process::id());
-
-        // A corrupted copy is replaced instead of failing.
-        fs::write(&files.metadata, b"not json").unwrap();
-        ensure_metadata(&files, 5000).unwrap();
-        assert_eq!(read().port, 5000);
+    fn the_runtime_namespace_is_stable_and_does_not_include_the_port() {
+        let root = runtime_root().unwrap();
+        let files = daemon_files().unwrap();
+        assert_eq!(files.directory, root.join(namespace_name()));
+        assert_eq!(daemon_files().unwrap().directory, files.directory);
+        assert!(files.directory.is_absolute());
+        assert_eq!(
+            files.directory.file_name().unwrap().to_str().unwrap(),
+            format!("gitto-{}", effective_user())
+        );
+        assert!(
+            !files
+                .directory
+                .to_string_lossy()
+                .contains(&DEFAULT_PORT.to_string()),
+            "the runtime namespace must not depend on the listener port"
+        );
+        assert!(check_socket_path(&files.socket).is_ok());
+        assert_eq!(
+            fs::metadata(&files.directory).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 
     #[test]
-    fn read_only_paths_never_create_the_private_cache() {
+    fn runtime_roots_must_be_existing_directories() {
+        let root = TestRoot::new();
+        assert!(usable_runtime_root(&root.0));
+        let file = root.0.join("file");
+        fs::write(&file, b"").unwrap();
+        assert!(!usable_runtime_root(&file));
+        assert!(!usable_runtime_root(Path::new("relative")));
+    }
+
+    /// Print the selected runtime root in a child process, so the parent can prove that a
+    /// different `TMPDIR` does not move the namespace. Only the parent's environment variable
+    /// turns this test into a probe.
+    #[test]
+    fn print_runtime_root() {
+        if std::env::var_os("GITTO_PRINT_RUNTIME_ROOT").is_none() {
+            return;
+        }
+        println!("gitto-runtime-root={}", runtime_root().unwrap().display());
+    }
+
+    #[test]
+    fn the_runtime_namespace_ignores_the_callers_temporary_directory() {
+        let executable = std::env::current_exe().unwrap();
+        let root_for = |temporary: &str| -> String {
+            let output = Process::new(&executable)
+                .args([
+                    "--exact",
+                    "daemon::tests::print_runtime_root",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("TMPDIR", temporary)
+                .env("GITTO_PRINT_RUNTIME_ROOT", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "probe failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .find_map(|line| {
+                    line.split_once("gitto-runtime-root=")
+                        .map(|(_, root)| root.trim().to_owned())
+                })
+                .expect("the probe prints the runtime root")
+        };
+        // Two callers with different temporary directories must meet in one namespace; using
+        // TMPDIR here would have produced two daemons and two registration lists.
+        assert_eq!(
+            root_for("/tmp/gitto-missing-temporary-a"),
+            root_for("/tmp/gitto-missing-temporary-b")
+        );
+    }
+
+    #[test]
+    fn read_only_paths_never_create_the_runtime_namespace() {
         let root = TestRoot::new();
         assert!(existing_daemon_files_in(&root.0).unwrap().is_none());
-        assert!(!cache_namespace(&root.0).unwrap().exists());
+        assert!(!root.0.join(namespace_name()).exists());
     }
 
     #[test]
-    fn daemon_files_live_in_one_private_namespace_for_the_user() {
-        let files = daemon_files().unwrap();
-        let temporary = std::env::temp_dir();
-        #[cfg(unix)]
-        // SAFETY: geteuid has no preconditions or memory effects.
-        let namespace = format!("gitto-{}", unsafe { libc::geteuid() });
-        #[cfg(not(unix))]
-        let namespace = "gitto".to_owned();
-        assert_eq!(files.directory, temporary.join(namespace));
-        assert_eq!(daemon_files().unwrap().directory, files.directory);
-        for path in [&files.registry, &files.metadata, &files.socket, &files.log] {
-            assert_eq!(path.parent(), Some(files.directory.as_path()));
-        }
-    }
-
-    #[test]
-    fn temporary_cache_rejects_relative_or_empty_roots() {
-        for root in ["relative", ""] {
-            assert_eq!(
-                cache_namespace(Path::new(root)).unwrap_err().kind(),
-                io::ErrorKind::InvalidInput
-            );
-        }
+    fn runtime_roots_must_be_absolute() {
+        let error = daemon_files_in(PathBuf::from("relative")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -1071,7 +1039,7 @@ mod tests {
             .join("daemon.sock");
         let error = check_socket_path(&path).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert!(error.to_string().contains("TMPDIR"), "{error}");
+        assert!(error.to_string().contains("Unix sockets"), "{error}");
         assert!(check_socket_path(Path::new("/tmp/gitto/daemon.sock")).is_ok());
     }
 
@@ -1079,17 +1047,13 @@ mod tests {
     async fn a_stale_socket_is_replaced_and_a_removed_one_is_republished() {
         let root = TestRoot::new();
         let files = root.files();
-        // A crashed daemon left its socket path behind without an owner.
-        drop(ControlSocket::bind(&files).unwrap());
+        let lock = daemon_lock(&files).unwrap().unwrap();
+        // A crashed daemon left its socket path behind; the new owner replaces it.
+        drop(ControlSocket::bind(&files, &lock).unwrap());
         assert!(files.socket.exists());
-        let mut socket = ControlSocket::bind(&files).unwrap();
-        assert_eq!(
-            fs::metadata(&files.socket).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-
-        // Temporary-directory cleanup while the daemon serves: the private control surface is
-        // rebuilt in place instead of leaving the daemon unreachable.
+        let mut socket = ControlSocket::bind(&files, &lock).unwrap();
+        // Runtime-directory cleanup while the daemon serves: the control surface is rebuilt in
+        // place instead of leaving the daemon unreachable.
         fs::remove_file(&files.socket).unwrap();
         assert!(socket.refresh().unwrap());
         assert!(files.socket.exists());
@@ -1097,6 +1061,7 @@ mod tests {
             !socket.refresh().unwrap(),
             "a live socket path is left alone"
         );
+        drop(lock);
     }
 
     #[tokio::test]
@@ -1104,7 +1069,7 @@ mod tests {
         let root = TestRoot::new();
         let files = root.files();
         assert!(probe(&files).await.unwrap().is_none());
-        assert!(!files.metadata.exists());
+        assert!(!files.socket.exists());
         assert!(!files.log.exists());
         assert!(!lock_is_held(&files).unwrap());
     }
@@ -1115,16 +1080,48 @@ mod tests {
         let files = root.files();
         let (health, stopped, _owner, server) = spawn_fake_daemon(&files, 5000).await;
         assert_eq!(probe(&files).await.unwrap().unwrap(), health);
+        assert_eq!(running_port(&files).await, Some(5000));
         assert!(registrations(&files).await.unwrap().is_empty());
         stop_daemon(&files).await.unwrap();
         assert!(stopped.load(Ordering::SeqCst));
         assert!(
             !lock_is_held(&files).unwrap(),
-            "a stopped daemon releases the private cache"
+            "a stopped daemon releases the private runtime"
         );
-        assert!(!files.socket.exists());
-        assert!(!files.metadata.exists());
+        // The daemon owns its endpoint: the CLI asks and waits, and never unlinks a socket that
+        // a newer daemon could have bound in the meantime.
+        assert!(files.socket.exists());
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_unacknowledged_shutdown_is_bounded_and_leaves_the_daemon_alone() {
+        let root = TestRoot::new();
+        let files = root.files();
+        let lock = daemon_lock(&files).unwrap().unwrap();
+        let socket = ControlSocket::bind(&files, &lock).unwrap();
+        // A daemon that accepts the connection but never replies must not be signalled by a
+        // numeric PID, and the CLI must not unlink the endpoint it does not own.
+        let server = tokio::spawn(async move {
+            if let Ok(stream) = socket.accept().await {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                drop(stream);
+            }
+        });
+        let started = Instant::now();
+        let error = stop_daemon(&files).await.unwrap_err().to_string();
+        assert!(
+            error.contains("did not acknowledge the shutdown request"),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "the failure must be bounded"
+        );
+        assert!(lock_is_held(&files).unwrap(), "the daemon is still running");
+        assert!(files.socket.exists(), "the CLI must not unlink the socket");
+        server.abort();
+        drop(lock);
     }
 
     #[tokio::test]
@@ -1157,142 +1154,6 @@ mod tests {
         health.protocol = PROTOCOL;
         health.version = "0.0.0".into();
         assert!(validate_health(&health).is_err());
-    }
-
-    #[test]
-    fn cached_metadata_reports_the_running_port_only_when_readable() {
-        let root = TestRoot::new();
-        let files = root.files();
-        assert_eq!(running_port(&files), None);
-        publish_metadata(&files, 5000).unwrap();
-        assert_eq!(running_port(&files), Some(5000));
-        fs::write(&files.metadata, b"not json").unwrap();
-        assert_eq!(running_port(&files), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn pid_validation_refuses_values_that_signal_more_than_one_process() {
-        for pid in [0, 1, libc::pid_t::MAX as u32 + 1, u32::MAX] {
-            let error = signal_pid(pid).unwrap_err().to_string();
-            assert!(
-                error.contains("Invalid private gitto runtime metadata"),
-                "{error}"
-            );
-        }
-        assert_eq!(signal_pid(2).unwrap(), 2);
-        assert_eq!(
-            signal_pid(libc::pid_t::MAX as u32).unwrap(),
-            libc::pid_t::MAX
-        );
-    }
-
-    #[cfg(unix)]
-    fn publish_fake_metadata(files: &DaemonFiles, pid: u32) {
-        let metadata = RuntimeMetadata {
-            protocol: PROTOCOL,
-            version: env!("CARGO_PKG_VERSION").into(),
-            port: 47319,
-            pid,
-        };
-        fs::write(&files.metadata, serde_json::to_vec(&metadata).unwrap()).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn stop_signal_accepts_an_incompatible_protocol_and_still_checks_identity() {
-        // `--kill` is the only recovery from a daemon left by another gitto version, so the
-        // stop path must not compare the protocol or version it signals.
-        let mut metadata = RuntimeMetadata {
-            protocol: PROTOCOL + 1,
-            version: "0.0.1".into(),
-            port: 47319,
-            pid: 4321,
-        };
-        assert_eq!(stop_target(&metadata).unwrap(), 4321);
-        metadata.port = 0;
-        assert!(stop_target(&metadata).is_err());
-        metadata.port = 47319;
-        metadata.pid = std::process::id();
-        let error = stop_target(&metadata).unwrap_err().to_string();
-        assert!(error.contains("points at this process"), "{error}");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_hung_daemon_is_signalled_only_while_it_holds_the_private_cache() {
-        let root = TestRoot::new();
-        let files = root.files();
-        let mut child = Process::new("/bin/sleep").arg("30").spawn().unwrap();
-        publish_fake_metadata(&files, child.id());
-
-        // No process owns the cache: the published PID may have been reused, so it must not
-        // be signalled.
-        let error = signal_hung_daemon(&files).await.unwrap_err().to_string();
-        assert!(
-            error.contains("No process holds the gitto cache lock"),
-            "{error}"
-        );
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "nothing may be signalled"
-        );
-        child.kill().unwrap();
-        child.wait().unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_hung_daemon_gets_sigterm_then_one_bounded_sigkill_escalation() {
-        use std::os::unix::process::ExitStatusExt;
-        let root = TestRoot::new();
-        let files = root.files();
-        // A live daemon holds the cache lock for its whole lifetime.
-        let guard = daemon_lock(&files).unwrap().unwrap();
-
-        let mut child = Process::new("/bin/sleep").arg("30").spawn().unwrap();
-        publish_fake_metadata(&files, child.id());
-        signal_hung_daemon_with(&files, Duration::ZERO)
-            .await
-            .unwrap();
-        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
-
-        // A daemon that ignores SIGTERM keeps the cache; one proven SIGKILL recovers it. The
-        // ignored disposition survives `exec`, so this is one process to clean up.
-        let mut ignoring = Process::new("/bin/sh")
-            .args(["-c", "trap '' TERM; exec sleep 30"])
-            .spawn()
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        publish_fake_metadata(&files, ignoring.id());
-        signal_hung_daemon_with(&files, Duration::from_millis(100))
-            .await
-            .unwrap();
-        assert_eq!(ignoring.wait().unwrap().signal(), Some(libc::SIGKILL));
-        drop(guard);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_daemon_that_never_published_metadata_is_reported_instead_of_signalled() {
-        let root = TestRoot::new();
-        let files = root.files();
-        let guard = daemon_lock(&files).unwrap().unwrap();
-        let error = signal_hung_daemon(&files).await.unwrap_err().to_string();
-        assert!(error.contains("never published"), "{error}");
-        drop(guard);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn metadata_pointing_at_this_process_is_never_signalled() {
-        let root = TestRoot::new();
-        let files = root.files();
-        let guard = daemon_lock(&files).unwrap().unwrap();
-        publish_fake_metadata(&files, std::process::id());
-        let error = signal_hung_daemon(&files).await.unwrap_err().to_string();
-        assert!(error.contains("points at this process"), "{error}");
-        drop(guard);
     }
 
     #[tokio::test]

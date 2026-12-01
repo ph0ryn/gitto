@@ -77,7 +77,7 @@ gitto: http://127.0.0.1:47319/r/<ID>/
 
 - **共有デーモンと複数リポジトリ** — 初回実行時にユーザーごとの共有デーモンを `127.0.0.1:47319` で 1 つ起動し、複数リポジトリを `/r/<ID>/` で同時に扱う。同じ作業ツリーには同じ URL を再利用し、別の worktree には別の URL を割り当てる。登録一覧とリポジトリ ID はデーモンの再起動後も保持する。`--port` はデーモン起動時のリスナーポートを上書きし、起動済みデーモンと異なるポートを明示するとエラーになる。
 - **セッションと自動終了** — ブラウザーが開いている間は `active`、すべてのタブを閉じて 30 秒経つと `inactive` になる。利用中のリポジトリがなくなってから 1 時間経つと共有デーモンは自動で終了する。画面の **Close repository**（`×`）で登録を削除し、他に利用中のリポジトリがなければ待機せずに終了する。
-- **ローカル限定・読み取り専用** — loopback（`127.0.0.1`）のみで待ち受けるため、起動したマシン上のブラウザーから利用する。CLI の登録・一覧・停止は HTTP ではなく、`$TMPDIR/gitto-<uid>/` に置く private な Unix socket で制御する。ファイルの編集や stage・commit・checkout などの書き込み操作は提供しない。
+- **ローカル限定・読み取り専用** — loopback（`127.0.0.1`）のみで待ち受けるため、起動したマシン上のブラウザーから利用する。CLI の登録・一覧・停止は HTTP ではなく、ユーザーごとのランタイム名前空間（macOS はユーザー別一時ディレクトリ、Linux は `$XDG_RUNTIME_DIR`・`/run/user/<uid>`・`/tmp` の順で選ぶ `gitto-<uid>/`）に置く private な Unix socket で制御する。この場所は `TMPDIR` に依存しないため、異なる一時ディレクトリから `gitto` を実行しても同じデーモンに接続する。ファイルの編集や stage・commit・checkout などの書き込み操作は提供しない。
 - **表示対象** — UTF-8 のテキストファイルを対象とする。バイナリ、サブモジュール、2 MiB を超えるファイルは本文を省略する。bare リポジトリではコミット履歴とコミット済みファイルのみ閲覧できる。
 
 ## Commands
@@ -99,8 +99,10 @@ gitto: http://127.0.0.1:47319/r/<ID>/
 - **`Port <port> is already in use. Use --port <port> to choose another port.`** — ポートが他のプロセスに使用されている。`gitto . --port 47320` のように別のポートを指定する。
 - **`A gitto daemon is already running on port <port>`** — 起動済みデーモンと異なるポートを明示した。`gitto --kill` で停止してから、`--port` を付けて再実行する。
 - **`Incompatible gitto daemon`** — 異なるバージョンの共有デーモンが起動している。`gitto --kill` で停止してから再実行する。
-- **`Timed out waiting for the gitto daemon`** — デーモンの起動または応答に失敗している。エラーメッセージに示されたログファイル（`server.log`）を確認する。応答しないデーモンは `gitto --kill` で停止できる。
+- **`Timed out waiting for the gitto daemon`** — デーモンの起動または応答に失敗している。エラーメッセージに示されたログファイル（`server.log`）を確認する。
+- **`The gitto daemon is running but did not acknowledge the shutdown request`** — 停止要求に応答しないデーモンは、推測した PID をシグナルで止めず、そのまま報告する。起動完了後に再実行するか、起動したターミナルや OS のプロセス管理から手動で停止する。
 - **`No gitto daemon is running.`** — デーモンが起動していない。`gitto .` で起動する（`--kill` ではエラーになる）。
+- **旧バージョンからの更新** — 変更前のポート別ストア（`$TMPDIR/gitto-<uid>/<port>/registry.json`）は自動移行しないため、リポジトリ ID は一度だけ変わる。旧バージョンのデーモンは自動停止しない。既定ポートを使っていた場合は、旧デーモンが終了してから `gitto .` を実行する。
 
 ## Documentation
 

@@ -32,7 +32,7 @@ use crate::{
     api::{self, AppState},
     assets,
     cli::{Cli, DEFAULT_PORT},
-    daemon::{self, ControlSocket, DaemonFiles},
+    daemon::{self, ControlSocket},
     git,
     protocol::{self, Command, Health, PROTOCOL, Reply},
     registry::{self, Registry},
@@ -270,16 +270,16 @@ impl From<registry::Error> for Failure {
 
 pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let files = daemon::daemon_files()?;
-    let _guard = daemon::daemon_lock(&files)?.ok_or_else(|| {
+    let Some(owner) = daemon::daemon_lock(&files)? else {
         let running = daemon::running_port(&files)
+            .await
             .map(|port| format!(" on port {port}"))
             .unwrap_or_default();
-        format!(
+        return Err(format!(
             "A gitto daemon is already running{running}. Stop it with `gitto --kill` before starting another one."
         )
-    })?;
-    // The lock proves no live daemon owns the cache, so a crashed daemon's leftovers can go.
-    daemon::remove_control_files(&files);
+        .into());
+    };
     let port = cli.port.unwrap_or(DEFAULT_PORT);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .await
@@ -297,12 +297,12 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         })?;
     let host = listener.local_addr()?.to_string();
     let registry = Registry::load(files.registry.clone(), Instant::now())?;
-    // Bind and publish only after the HTTP listener owns the port, so a failed start leaves no
-    // control surface that claims to be ready.
-    let socket = ControlSocket::bind(&files)?;
-    daemon::publish_metadata(&files, port)?;
+    // Bind the control socket only after the HTTP listener owns the port, so a failed start
+    // leaves no control surface that claims to be ready. Holding the daemon lock is what
+    // proves that a leftover socket path is a crash artifact and not a live owner.
+    let socket = ControlSocket::bind(&files, &owner)?;
     let state = ServerState::new(registry);
-    let control = tokio::spawn(control_loop(state.clone(), files.clone(), socket, port));
+    let control = tokio::spawn(control_loop(state.clone(), socket, port));
     let app = application(state.clone(), host);
     let (stopped, signal) = tokio::sync::oneshot::channel();
     let serving = axum::serve(listener, app).with_graceful_shutdown(async move {
@@ -319,8 +319,10 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     .await;
     control.abort();
     let _ = control.await;
-    // Still holding the daemon lock, so no other daemon can have claimed these paths.
-    daemon::remove_control_files(&files);
+    // Still holding the daemon lock: no other daemon can have bound this path, so the owner
+    // removes its own endpoint before releasing the lock.
+    daemon::remove_control_socket(&files, &owner);
+    drop(owner);
     result?;
     Ok(())
 }
@@ -368,12 +370,7 @@ fn application(state: ServerState, host: String) -> Router {
 }
 
 /// Accept CLI requests on the private Unix socket for as long as the daemon serves.
-async fn control_loop(
-    state: ServerState,
-    files: DaemonFiles,
-    mut socket: ControlSocket,
-    port: u16,
-) {
+async fn control_loop(state: ServerState, mut socket: ControlSocket, port: u16) {
     let mut refresh = tokio::time::interval(CONTROL_REFRESH_INTERVAL);
     // Missed refreshes while the runtime was busy re-arm from now instead of replaying.
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -397,14 +394,11 @@ async fn control_loop(
                 }
             },
             _ = refresh.tick() => {
-                // Temporary-directory cleanup can remove the socket and the metadata while
-                // this daemon keeps serving: republish them so later CLI calls stay possible.
-                if let Err(error) = daemon::ensure_metadata(&files, port) {
-                    report_control_error(&mut last_error, error);
-                } else if let Err(error) = socket.refresh() {
-                    report_control_error(&mut last_error, error);
-                } else {
-                    last_error = None;
+                // Runtime-directory cleanup can remove the socket while this daemon keeps
+                // serving: rebuild it so later CLI calls stay possible.
+                match socket.refresh() {
+                    Ok(_) => last_error = None,
+                    Err(error) => report_control_error(&mut last_error, error),
                 }
             }
             // A committed stop also ends the control surface; the CLI response was already
@@ -921,7 +915,7 @@ async fn shutdown(state: ServerState) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
-    // SIGINT (Ctrl+C) and SIGTERM (--kill's PID fallback, service managers) both mean stop.
+    // SIGINT (Ctrl+C) and SIGTERM (service managers, a startup child we stop) both mean stop.
     let stop_signal = async {
         #[cfg(unix)]
         {
@@ -1014,6 +1008,7 @@ async fn protect(State(host): State<String>, request: Request, next: Next) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::DaemonFiles;
     use crate::registry::RegistrationStatus;
     use axum::{body::Body, routing::get};
     use tower::ServiceExt;
@@ -1409,13 +1404,10 @@ mod tests {
     async fn control_socket_serves_commands_until_shutdown() {
         let fixture = TestApp::new();
         let files = daemon_files(&fixture);
-        let socket = ControlSocket::bind(&files).unwrap();
-        let control = tokio::spawn(control_loop(
-            fixture.state.clone(),
-            files.clone(),
-            socket,
-            47319,
-        ));
+        // Binding the control socket requires the daemon lock, like any real owner.
+        let owner = daemon::daemon_lock(&files).unwrap().unwrap();
+        let socket = ControlSocket::bind(&files, &owner).unwrap();
+        let control = tokio::spawn(control_loop(fixture.state.clone(), socket, 47319));
         match control_request(&files, Command::Health).await {
             Reply::Health { health } => assert_eq!(health.port, 47319),
             other => panic!("unexpected reply: {other:?}"),
@@ -1432,6 +1424,7 @@ mod tests {
         // The control surface ends once the stop is committed.
         let ended = tokio::time::timeout(Duration::from_secs(1), control).await;
         assert!(ended.is_ok(), "a stop must end the control loop");
+        drop(owner);
     }
 
     #[tokio::test]
