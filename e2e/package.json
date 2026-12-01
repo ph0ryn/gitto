@@ -1,0 +1,15 @@
+{
+  "name": "gitto-e2e",
+  "version": "0.2.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test helpers.test.mjs",
+    "test:e2e": "node run.mjs",
+    "test:e2e:helpers": "node --test helpers.test.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.65.1"
+  },
+  "packageManager": "pnpm@11.22.0"
+}

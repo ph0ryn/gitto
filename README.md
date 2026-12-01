@@ -8,6 +8,16 @@ gitto は、作業中の変更と過去のコミットをブラウザで読め�
 
 - Git CLI
 
+## Install
+
+ソースからインストールする。Go 1.25 以降、Node.js、pnpm を用意する。Nix を使う場合は `nix develop` で開発環境に入れる。
+
+```sh
+pnpm --dir web install --frozen-lockfile
+pnpm --dir web build
+go install ./cmd/gitto
+```
+
 ## Usage
 
 閲覧したいリポジトリのルートか、そのサブディレクトリで実行する。
@@ -29,6 +39,18 @@ gitto .
 
 - [architecture.md](docs/architecture.md)
 - [verification.md](docs/verification.md)
+
+## Development
+
+Web UI をビルドした状態で、リポジトリのルートから実行する。
+
+```sh
+pnpm --dir web check
+pnpm --dir web test --run
+go test -race ./...
+```
+
+実ブラウザでの検証手順は [Browser E2E](e2e/README.md) を参照。
 
 ## License
 
