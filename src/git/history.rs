@@ -1,11 +1,21 @@
 use super::{Error, Git, types::*};
 
+/// Largest offset `git log --skip` accepts; larger values are not integers to Git.
+const MAX_OFFSET: usize = i32::MAX as usize;
+
 impl Git {
     /// One page of the topological history under `query.revision`, counted with
     /// `rev-list --count` so a page does not walk the whole history.
     pub async fn commits(&self, query: CommitsQuery) -> Result<History, Error> {
         if !(1..=100).contains(&query.limit) {
             return Err(Error::Invalid("limit must be between 1 and 100".into()));
+        }
+        // `git log --skip` parses a signed 32-bit integer and fails with exit
+        // 128 above it, so reject the offset instead of turning it into a 500.
+        if query.offset > MAX_OFFSET {
+            return Err(Error::Invalid(format!(
+                "offset must be between 0 and {MAX_OFFSET}"
+            )));
         }
         let Some(revision) = self.commit_at(&query.revision).await? else {
             return Ok(History {
@@ -145,6 +155,19 @@ mod tests {
     #[test]
     fn empty_output_has_no_commits() {
         assert!(parse_commit_details(b"").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn offsets_beyond_the_git_skip_limit_are_rejected_before_git_runs() {
+        let git = Git::open("/no-repository");
+        let result = git
+            .commits(CommitsQuery {
+                revision: "HEAD".into(),
+                offset: MAX_OFFSET + 1,
+                limit: 50,
+            })
+            .await;
+        assert!(matches!(result, Err(Error::Invalid(_))));
     }
 
     #[test]

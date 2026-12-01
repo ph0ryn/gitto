@@ -92,12 +92,12 @@ impl Git {
 }
 
 /// Paths from `grep -l -z`: `<prefix><path>\0` records; the tree-ish prefix is
-/// literal and can simply be cut off.
+/// literal and can simply be cut off. Git adds nothing after the NUL, so the
+/// record is the path verbatim, including a trailing newline in the name.
 fn grep_paths(output: &[u8], prefix: &str) -> Result<Vec<String>, Error> {
     let prefix = prefix.as_bytes();
     let mut paths = Vec::new();
     for record in output.split(|&byte| byte == 0) {
-        let record = record.strip_suffix(b"\n").unwrap_or(record);
         if record.is_empty() {
             continue;
         }
@@ -199,6 +199,14 @@ mod tests {
         assert_eq!(
             grep_paths(b"a.txt\0b.txt\0", "").unwrap(),
             ["a.txt", "b.txt"]
+        );
+        assert_eq!(
+            grep_paths(b"trailing\n\0plain\0", "").unwrap(),
+            ["trailing\n", "plain"]
+        );
+        assert_eq!(
+            grep_paths(b"HEAD:trailing\n\0", "HEAD:").unwrap(),
+            ["trailing\n"]
         );
         assert!(grep_paths(b"other:x\0", "HEAD:").is_err());
     }

@@ -80,6 +80,15 @@ pub(crate) fn group_conflicts(entries: Vec<IndexEntry>) -> Vec<ConflictGroup> {
         .collect()
 }
 
+/// Keep only the entries whose path equals the request, since a pathspec that
+/// names a directory also matches the files below it.
+fn exact_path_entries(entries: Vec<IndexEntry>, path: &str) -> Vec<IndexEntry> {
+    entries
+        .into_iter()
+        .filter(|entry| entry.path == path)
+        .collect()
+}
+
 /// Parse NUL-terminated `<mode> <oid> <stage>\t<path>` records.
 pub(crate) fn parse_index_entries(output: &[u8]) -> Result<Vec<IndexEntry>, Error> {
     let mut entries = Vec::new();
@@ -169,7 +178,9 @@ impl Git {
         self.blob_content(path.to_owned(), &entry.oid).await
     }
 
-    /// `ls-files --stage` records for one path (all conflict stages).
+    /// `ls-files --stage` records for exactly one path (all conflict stages).
+    /// The pathspec also matches everything under a directory, so records for
+    /// other paths are dropped rather than shown as this file's content.
     pub(crate) async fn index_entries(&self, path: &str) -> Result<Vec<IndexEntry>, Error> {
         let output = self
             .output(&["ls-files", "-z", "--stage", "--", path])
@@ -177,7 +188,10 @@ impl Git {
         if !output.ok() {
             return Err(command::failure(&output.stderr));
         }
-        parse_index_entries(&output.stdout)
+        Ok(exact_path_entries(
+            parse_index_entries(&output.stdout)?,
+            path,
+        ))
     }
 
     /// Blob content classified as text, binary, or too large.
@@ -335,6 +349,20 @@ mod tests {
     fn malformed_index_records_are_rejected() {
         assert!(parse_index_entries(b"garbage\0").is_err());
         assert!(parse_index_entries(b"100644 oid\0").is_err());
+    }
+
+    #[test]
+    fn index_entries_keep_only_the_requested_path() {
+        let output = concat!(
+            "100644 d85166490bde1a3aebd06c792801d1b83421458c 0\tsrc/api.rs\0",
+            "100644 831a224c0645b32dc157c374424e95ef41d5151c 0\tsrc\0",
+        )
+        .as_bytes();
+        let entries = parse_index_entries(output).unwrap();
+        let exact = exact_path_entries(entries, "src");
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].path, "src");
+        assert!(exact_path_entries(parse_index_entries(output).unwrap(), "absent").is_empty());
     }
 
     #[test]
