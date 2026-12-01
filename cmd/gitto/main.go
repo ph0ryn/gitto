@@ -20,6 +20,7 @@ import (
 	"github.com/ph0ryn/gitto/internal/gitread"
 	"github.com/ph0ryn/gitto/internal/server"
 	"github.com/ph0ryn/gitto/internal/workspace"
+	"github.com/ph0ryn/gitto/web"
 )
 
 const (
@@ -199,9 +200,13 @@ func serve(state, listenAddr string) error {
 		return err
 	}
 	defer monitor.Close()
+	assets, err := web.Assets()
+	if err != nil {
+		return err
+	}
 	mux := http.NewServeMux()
 	mux.Handle("/control/", server.NewControl(listenAddr, secret, registry))
-	mux.Handle("/", server.NewBrowser(listenAddr, registry, monitor, nil))
+	mux.Handle("/", server.NewBrowser(listenAddr, registry, monitor, assets))
 	httpServer := &http.Server{
 		Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second,
 	}
