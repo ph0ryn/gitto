@@ -52,6 +52,7 @@ func NewBrowser(host string, registry *workspace.Registry, monitor *workspace.Mo
 	mux.HandleFunc("GET /api/w/{id}/view", b.request(b.view))
 	mux.HandleFunc("GET /api/w/{id}/tree", b.request(b.tree))
 	mux.HandleFunc("GET /api/w/{id}/history", b.request(b.history))
+	mux.HandleFunc("GET /api/w/{id}/search", b.request(b.search))
 	mux.HandleFunc("GET /api/w/{id}/events", b.request(b.events))
 	mux.HandleFunc("/api/", http.NotFound)
 	if assets != nil {
@@ -244,6 +245,30 @@ func (b *browser) history(w http.ResponseWriter, r *http.Request, state *viewRep
 		Commits []gitread.Commit `json:"commits"`
 		HasMore bool             `json:"hasMore"`
 	}{append([]gitread.Commit{}, commits...), hasMore})
+}
+
+func (b *browser) search(w http.ResponseWriter, r *http.Request, state *viewRepository) {
+	target, _, ok := b.readTarget(w, r, state)
+	if !ok {
+		return
+	}
+	oid := target.OID
+	if target.Working {
+		oid = ""
+	} else if oid == "" {
+		writeJSON(w, gitread.SearchResult{Files: []gitread.SearchFile{}})
+		return
+	}
+	result, err := state.repo.Search(r.Context(), oid, r.URL.Query().Get("q"))
+	if err != nil {
+		b.readError(w, err)
+		return
+	}
+	if b.isStale(r, state, target) {
+		b.stale(w)
+		return
+	}
+	writeJSON(w, result)
 }
 
 func (b *browser) events(w http.ResponseWriter, r *http.Request, state *viewRepository) {

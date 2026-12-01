@@ -78,6 +78,16 @@ func TestBrowserViewTreeAndStaleGeneration(t *testing.T) {
 		t.Fatalf("unexpected tree: %s", tree.Body.String())
 	}
 	get(base+"/tree?working=true&generation=old/0", http.StatusConflict)
+	search := get(base+"/search?working=true&q=tracked&generation="+data.Generation, http.StatusOK)
+	var matches struct {
+		Files []struct{ Path string }
+	}
+	if err := json.Unmarshal(search.Body.Bytes(), &matches); err != nil {
+		t.Fatal(err)
+	}
+	if len(matches.Files) != 1 || matches.Files[0].Path != "working.txt" {
+		t.Fatalf("unexpected search result: %s", search.Body.String())
+	}
 	get("/api/w/unknown/view", http.StatusNotFound)
 	page := get("/w/"+entry.ID, http.StatusOK)
 	if page.Body.String() != "<title>gitto</title>" {
