@@ -22,8 +22,15 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("Could not generate a registration ID: {0}")]
     Random(getrandom::Error),
-    #[error("Invalid registry: {0}")]
-    Invalid(String),
+    /// The cache file exists but its contents cannot be trusted. It is never repaired or
+    /// moved aside automatically, so the message tells the user how to recover.
+    #[error(
+        "Invalid gitto registry {}: {detail}. Delete that file to recover; gitto never deletes it automatically",
+        path.display()
+    )]
+    Corrupt { path: PathBuf, detail: String },
+    #[error("Repository paths must be absolute")]
+    RelativePath,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,8 +65,14 @@ pub struct Registry {
 impl Registry {
     /// Load identities only. Cached entries never restore a session or idle timer.
     pub fn load(file: PathBuf, now: Instant) -> Result<Self, Error> {
+        let torn = |detail: &str| Error::Corrupt {
+            path: file.clone(),
+            detail: detail.to_owned(),
+        };
         let entries: Vec<CachedRegistration> = match fs::read(&file) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|error| torn(&error.to_string()))?
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error.into()),
         };
@@ -72,15 +85,13 @@ impl Registry {
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             {
-                return Err(Error::Invalid(
-                    "expected a 32-character lowercase hex ID".into(),
-                ));
+                return Err(torn("expected a 32-character lowercase hex ID"));
             }
             if !entry.path.is_absolute() {
-                return Err(Error::Invalid("repository paths must be absolute".into()));
+                return Err(torn("repository paths must be absolute"));
             }
             if !ids.insert(&entry.id) || !paths.insert(&entry.path) {
-                return Err(Error::Invalid("duplicate repository ID or path".into()));
+                return Err(torn("duplicate repository ID or path"));
             }
         }
         Ok(Self {
@@ -95,7 +106,7 @@ impl Registry {
     /// The caller supplies the canonical worktree or bare repository root.
     pub fn register(&mut self, path: PathBuf, now: Instant) -> Result<Registration, Error> {
         if !path.is_absolute() {
-            return Err(Error::Invalid("repository paths must be absolute".into()));
+            return Err(Error::RelativePath);
         }
         let id = if let Some(entry) = self.entries.iter().find(|entry| entry.path == path) {
             entry.id.clone()
@@ -586,10 +597,17 @@ mod tests {
         let directory = TestDirectory::new();
         let corrupt = b"not JSON";
         fs::write(directory.file(), corrupt).unwrap();
-        assert!(matches!(
-            Registry::load(directory.file(), Instant::now()),
-            Err(Error::Json(_))
-        ));
+        // A broken cache names its file and how to recover instead of resetting itself.
+        let error = Registry::load(directory.file(), Instant::now())
+            .err()
+            .expect("a corrupt cache must not load");
+        assert!(matches!(error, Error::Corrupt { .. }), "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains(&directory.file().display().to_string()),
+            "{message}"
+        );
+        assert!(message.contains("Delete that file to recover"), "{message}");
         assert_eq!(fs::read(directory.file()).unwrap(), corrupt);
         assert!(matches!(
             Registry::load(directory.0.clone(), Instant::now()),
@@ -621,7 +639,7 @@ mod tests {
             fs::write(directory.file(), &bytes).unwrap();
             assert!(matches!(
                 Registry::load(directory.file(), Instant::now()),
-                Err(Error::Invalid(_))
+                Err(Error::Corrupt { .. })
             ));
             assert_eq!(fs::read(directory.file()).unwrap(), bytes);
         }
@@ -634,7 +652,7 @@ mod tests {
         let mut registry = Registry::load(directory.file(), now).unwrap();
         assert!(matches!(
             registry.register(PathBuf::from("relative"), now),
-            Err(Error::Invalid(_))
+            Err(Error::RelativePath)
         ));
         assert!(registry.list(now).is_empty());
         assert!(!directory.file().exists());
