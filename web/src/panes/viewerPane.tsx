@@ -21,7 +21,7 @@ export type {
 
 export type ViewerPaneProps = {
   path?: string;
-  compare?: string;
+  heading?: string;
   view: "file" | "diff" | "search" | "";
   content?: FileContent;
   diff?: DiffResult;
@@ -135,7 +135,7 @@ function ViewerContent({
 
 export function ViewerPane({
   path,
-  compare,
+  heading,
   view,
   content,
   diff,
@@ -161,27 +161,22 @@ export function ViewerPane({
     if (searchOpen) input.current?.focus();
   }, [searchOpen]);
 
-  const parts = path === undefined ? null : splitPath(path);
+  const label = path ?? heading;
+  const parts = label === undefined ? null : splitPath(label);
 
   return (
     <section className="viewer-column" aria-label="Repository content" aria-busy={loading}>
       <header className="viewer-heading">
         {parts ? (
           <>
-            <EntryIcon
-              name={parts.filename}
-              kind={iconKind(view === "file" ? content?.kind : undefined)}
-            />
-            <h2 title={path} aria-label={path}>
+            {view === "file" && content ? (
+              <EntryIcon name={parts.filename} kind={iconKind(content.kind)} />
+            ) : null}
+            <h2 title={label} aria-label={label}>
               <span className="viewer-directory">{parts.directory}</span>
               <span className="viewer-filename">{parts.filename}</span>
             </h2>
           </>
-        ) : null}
-        {compare ? (
-          <span className="viewer-compare" title={compare}>
-            {compare}
-          </span>
         ) : null}
         {view !== "" ? (
           <button

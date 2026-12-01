@@ -31,12 +31,12 @@
 | Conflicts | 存在する base・ours・theirs とディスク上の版 | 読んでいる版を明示 |
 | コミット | 第一親 → 選択コミット | 選択コミットの全体差分またはファイル別差分。ルートコミットでは空ツリーと比較 |
 
-Viewer のヘッダーに対象パスと比較範囲を示す。全文のガターには追加行・変更行・削除境界を表示する。差分から全文に切り替えると対応する版の行を開く。削除されたファイルも選択でき、unstaged deletion なら index、staged deletion なら HEAD の本文を「削除前」と明示して表示する。
+Viewer のヘッダーには、ファイルのパス、コミット全体の差分、検索結果に応じた見出しを表示する。全文のガターには追加行・変更行・削除境界を表示する。差分から全文に切り替えると対応する版の行を開く。削除されたファイルも選択でき、unstaged deletion なら index、staged deletion なら HEAD の本文を「削除前」と明示して表示する。
 
 ## ペインと移動
 
 - **Files** は追跡済み・新規・未追跡・削除済みの項目を一つのツリーに表示する。modified、added、untracked、deleted、conflicted を色と記号で示し、親フォルダにも状態を集約する。
-- **Changes** は Tracked（staged、unstaged、conflicts）と Untracked に分ける。ファイル名を主表示にして親パスを添え、各行に読み取り専用の staged チェックボックスを表示する。部分 stage 済みのファイルは Files では一項目、Changes では比較範囲ごとに二行になる。
+- **Changes** は作業表示を Tracked（staged、unstaged、conflicts）と Untracked に分け、コミットの変更は Commit にまとめる。各グループのファイルを展開・折りたたみできるツリーで表示する。作業表示のファイルには読み取り専用の staged チェックボックスを添える。部分 stage 済みのファイルは Files では一項目、Changes では比較範囲ごとに二行になる。
 - **Viewer** は本文、ファイル差分、コミット全体差分、検索結果を表示する。Changes や検索からファイルを開くと Files でも親フォルダを展開する。
 - **History** は選んだ履歴の起点を保つ。同じ worktree でもタブごとに別々のコミットやファイルを読める。
 

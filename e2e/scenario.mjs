@@ -125,8 +125,15 @@ export async function runScenario({ url, baseOrigin, fixture, chromePath, artifa
     await stagedRow.waitFor({ state: "visible", timeout: 30_000 });
     await unstagedRow.waitFor({ state: "visible", timeout: 30_000 });
 
+    const folder = working.locator(".change-tree summary.tree-row").filter({ hasText: /^src$/ });
+    await folder.click();
+    await stagedRow.waitFor({ state: "hidden" });
+    await folder.click();
+    await stagedRow.waitFor({ state: "visible" });
+
     const stagedDiff = working.getByRole("table", { name: `${partial} diff`, exact: true });
     await stagedDiff.waitFor({ state: "visible", timeout: 30_000 });
+    assert.equal(await working.locator(".viewer-heading").textContent(), partial);
     const firstDisplayMs = Math.round(performance.now() - navigationStarted);
     assert.match(await stagedDiff.innerText(), /beta-staged/);
 

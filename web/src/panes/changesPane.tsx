@@ -1,4 +1,7 @@
 import { EntryIcon } from "./entryIcon";
+import { TreeChevron } from "./filesPane";
+
+import type { CSSProperties } from "react";
 
 export type Change = {
   path: string;
@@ -21,6 +24,21 @@ type ChangeGroup = {
 };
 
 type ChangeState = "modified" | "added" | "untracked" | "deleted" | "conflicted";
+type ChangeFolder = {
+  name: string;
+  path: string;
+  state: ChangeState;
+  children: ChangeNode[];
+};
+type ChangeNode = ChangeFolder | { name: string; change: Change };
+
+const statePriority: Record<ChangeState, number> = {
+  untracked: 0,
+  added: 1,
+  modified: 2,
+  deleted: 3,
+  conflicted: 4,
+};
 
 function isUntracked(change: Change): boolean {
   return change.kind === "untracked" || change.comparison === "untracked";
@@ -43,7 +61,6 @@ function fileCount(changes: readonly Change[]): number {
   return new Set(changes.map((change) => change.path)).size;
 }
 
-// The stylesheet has one glyph per status; rename and copy are shown as modifications.
 function changeState(kind: string): ChangeState {
   switch (kind) {
     case "added":
@@ -83,11 +100,47 @@ function rowLabel(change: Change): string {
   return `${change.path} diff (${comparisonLabel(change)} · ${change.kind}${origin})`;
 }
 
-function splitPath(path: string): { name: string; parent: string } {
-  const slash = path.lastIndexOf("/");
-  return slash < 0
-    ? { name: path, parent: "" }
-    : { name: path.slice(slash + 1), parent: path.slice(0, slash) };
+function changeTree(changes: readonly Change[]): ChangeNode[] {
+  const root: ChangeNode[] = [];
+  const folders = new Map<string, ChangeFolder>();
+  for (const change of changes) {
+    const parts = change.path.split("/");
+    const state = changeState(change.kind);
+    let children = root;
+    let path = "";
+    for (const name of parts.slice(0, -1)) {
+      path = path === "" ? name : `${path}/${name}`;
+      let folder = folders.get(path);
+      if (folder === undefined) {
+        folder = { name, path, state, children: [] };
+        folders.set(path, folder);
+        children.push(folder);
+      } else if (statePriority[state] > statePriority[folder.state]) {
+        folder.state = state;
+      }
+      children = folder.children;
+    }
+    children.push({ name: parts.at(-1) ?? change.path, change });
+  }
+  return compact(root);
+}
+
+function compact(nodes: ChangeNode[]): ChangeNode[] {
+  return nodes
+    .map((node) => {
+      if (!("children" in node)) return node;
+      let { name, path, children } = node;
+      while (children.length === 1 && "children" in children[0]) {
+        const child = children[0];
+        name = `${name}/${child.name}`;
+        path = child.path;
+        children = child.children;
+      }
+      return { ...node, name, path, children: compact(children) };
+    })
+    .sort(
+      (a, b) => Number("children" in b) - Number("children" in a) || a.name.localeCompare(b.name),
+    );
 }
 
 function StageCheckbox({ change }: { change: Change }) {
@@ -107,41 +160,99 @@ function StageCheckbox({ change }: { change: Change }) {
 
 function ChangeRow({
   change,
+  name,
+  depth,
   selected,
   working,
   onSelect,
 }: {
   change: Change;
+  name: string;
+  depth: number;
   selected: boolean;
   working: boolean;
   onSelect: (change: Change) => void;
 }) {
-  const { name, parent } = splitPath(change.path);
   const title = change.oldPath
     ? `${change.path} (${originLabel(change)} ${change.oldPath})`
     : change.path;
 
   return (
-    <li>
-      <div className="change-item">
-        <button
-          type="button"
-          className={`tree-row change-row ${selected ? "is-selected" : ""}`}
-          title={title}
-          data-change={changeState(change.kind)}
-          aria-label={rowLabel(change)}
-          aria-pressed={selected}
-          onClick={() => onSelect(change)}
-        >
-          <span className="tree-chevron is-leaf" aria-hidden="true" />
-          <EntryIcon name={name} kind="blob" />
-          <span className="tree-name">{name}</span>
-          {parent ? <span className="change-parent">{parent}</span> : null}
-          <span className="status-mark" aria-hidden="true" />
-        </button>
-        {working ? <StageCheckbox change={change} /> : null}
-      </div>
-    </li>
+    <div className="change-item">
+      <button
+        type="button"
+        className={`tree-row change-row ${selected ? "is-selected" : ""}`}
+        style={{ paddingLeft: 8 + depth * 16 }}
+        title={title}
+        data-change={changeState(change.kind)}
+        aria-label={rowLabel(change)}
+        aria-pressed={selected}
+        onClick={() => onSelect(change)}
+      >
+        <TreeChevron />
+        <EntryIcon name={name} kind="blob" />
+        <span className="tree-name">{name}</span>
+      </button>
+      {working ? <StageCheckbox change={change} /> : null}
+    </div>
+  );
+}
+
+type TreeProps = Pick<
+  ChangesPaneProps,
+  "working" | "selectedPath" | "selectedComparison" | "onSelect"
+>;
+
+function ChangeTree({
+  nodes,
+  depth = 0,
+  ...props
+}: TreeProps & { nodes: ChangeNode[]; depth?: number }) {
+  return (
+    <ul className="tree-list change-tree">
+      {nodes.map((node) => {
+        if ("children" in node) {
+          return (
+            <li key={`folder:${node.path}`}>
+              <details open>
+                <summary
+                  className="tree-row"
+                  title={node.path}
+                  data-change={node.state}
+                  style={{ paddingLeft: 8 + depth * 16 }}
+                >
+                  <TreeChevron expanded />
+                  <EntryIcon name={node.path} kind="tree" />
+                  <EntryIcon name={node.path} kind="tree" expanded />
+                  <span className="tree-name">{node.name}</span>
+                </summary>
+                <div
+                  className="tree-children"
+                  style={{ "--guide-left": `${15 + depth * 16}px` } as CSSProperties}
+                >
+                  <ChangeTree nodes={node.children} depth={depth + 1} {...props} />
+                </div>
+              </details>
+            </li>
+          );
+        }
+        const { change, name } = node;
+        return (
+          <li key={`file:${change.comparison}:${change.path}:${change.oldPath ?? ""}`}>
+            <ChangeRow
+              change={change}
+              name={name}
+              depth={depth}
+              working={props.working}
+              selected={
+                change.path === props.selectedPath && change.comparison === props.selectedComparison
+              }
+              onSelect={props.onSelect}
+            />
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
@@ -186,19 +297,13 @@ export function ChangesPane({
                     {count}
                   </span>
                 </summary>
-                <ul className="tree-list change-tree">
-                  {group.changes.map((change) => (
-                    <ChangeRow
-                      key={`${change.comparison}:${change.path}:${change.oldPath ?? ""}`}
-                      change={change}
-                      working={working}
-                      selected={
-                        change.path === selectedPath && change.comparison === selectedComparison
-                      }
-                      onSelect={onSelect}
-                    />
-                  ))}
-                </ul>
+                <ChangeTree
+                  nodes={changeTree(group.changes)}
+                  working={working}
+                  selectedPath={selectedPath}
+                  selectedComparison={selectedComparison}
+                  onSelect={onSelect}
+                />
               </details>
             );
           })

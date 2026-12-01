@@ -69,10 +69,26 @@ describe("ChangesPane rows", () => {
 
     for (const row of rows) {
       expect(within(row).getByText("main.ts")).toHaveClass("tree-name");
-      expect(within(row).getByText("src")).toHaveClass("change-parent");
-      expect(row.querySelector(".status-mark")).toBeInTheDocument();
+      expect(within(row).queryByText("src")).not.toBeInTheDocument();
+      expect(row.closest("details")?.querySelector("summary")).toHaveTextContent("src");
       expect(row).toHaveAttribute("data-change", "modified");
     }
+  });
+
+  it("opens folders by default, compacts single-folder chains, and lets them collapse", async () => {
+    renderPane({
+      changes: [
+        { path: "src/app/lib/main.ts", kind: "modified", comparison: "staged" },
+        { path: "src/app/lib/config.ts", kind: "modified", comparison: "unstaged" },
+      ],
+    });
+
+    const folder = screen.getByText("src/app/lib");
+    expect(folder.closest("details")).toHaveAttribute("open");
+    expect(screen.getByRole("button", { name: /^src\/app\/lib\/main\.ts diff/ })).toBeVisible();
+    await userEvent.setup().click(folder);
+    expect(folder.closest("details")).not.toHaveAttribute("open");
+    expect(folder.closest("details")?.querySelector("button")).not.toBeVisible();
   });
 
   it("marks only the selected comparison side", () => {
@@ -109,7 +125,7 @@ describe("ChangesPane rows", () => {
     expect(screen.getByRole("checkbox", { name: "Staged: notes.txt" })).not.toBeChecked();
   });
 
-  it("shows the status glyph for each kind", () => {
+  it("keeps the color state of each kind", () => {
     renderPane({
       changes: [
         { path: "added.txt", kind: "added", comparison: "staged" },

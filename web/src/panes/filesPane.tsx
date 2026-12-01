@@ -60,7 +60,7 @@ function CloseIcon() {
   );
 }
 
-function TreeChevron({ expanded }: { expanded?: boolean }) {
+export function TreeChevron({ expanded }: { expanded?: boolean }) {
   return (
     <span
       aria-hidden="true"

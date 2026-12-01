@@ -45,10 +45,9 @@ function fileContent(overrides: Partial<FileContent> = {}): FileContent {
 }
 
 describe("ViewerPane heading", () => {
-  it("splits the path and shows the comparison range", () => {
+  it("shows the split path without comparison notation", () => {
     renderPane({
       path: "src/main.ts",
-      compare: "HEAD → disk",
       view: "file",
       content: fileContent(),
     });
@@ -56,7 +55,7 @@ describe("ViewerPane heading", () => {
     const heading = screen.getByRole("heading", { name: "src/main.ts" });
     expect(within(heading).getByText("src/")).toHaveClass("viewer-directory");
     expect(within(heading).getByText("main.ts")).toHaveClass("viewer-filename");
-    expect(screen.getByText("HEAD → disk")).toHaveClass("viewer-compare");
+    expect(screen.queryByText("HEAD → disk")).not.toBeInTheDocument();
   });
 
   it("closes the view and only offers the close button for one", async () => {

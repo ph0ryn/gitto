@@ -555,17 +555,6 @@ summary.tree-row::-webkit-details-marker {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* Short comparison range, e.g. "HEAD → disk"; muted so the path stays dominant. */
-.viewer-compare {
-  flex-shrink: 0;
-  max-width: 45%;
-  overflow: hidden;
-  color: var(--muted);
-  font: 11px/1.5 var(--mono);
-  font-variant-numeric: tabular-nums;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .icon-button {
   display: inline-flex;
   align-items: center;
@@ -815,6 +804,9 @@ summary.tree-row::-webkit-details-marker {
 .change-tree summary:hover {
   background: var(--hover);
 }
+.change-tree summary.tree-row {
+  grid-template-columns: 10px 14px minmax(0, 1fr);
+}
 .change-item {
   display: flex;
   align-items: center;
@@ -827,17 +819,7 @@ summary.tree-row::-webkit-details-marker {
   gap: 6px;
 }
 .change-row .tree-name {
-  flex: 0 1 auto;
-}
-/* Parent path trails the filename and gives up space first. */
-.change-parent {
-  flex: 1 1 0;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--muted);
-  font-size: 11px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  flex: 1;
 }
 .stage-checkbox {
   width: 12px;

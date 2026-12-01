@@ -247,7 +247,7 @@ describe("browsing", () => {
       ),
     );
     expect(await screen.findByRole("heading", { name: "src/main.ts" })).toBeInTheDocument();
-    expect(screen.getByText("HEAD → disk")).toBeInTheDocument();
+    expect(screen.queryByText("HEAD → disk")).not.toBeInTheDocument();
     expect(scrollIntoView).toHaveBeenCalled();
   });
 
@@ -371,6 +371,9 @@ describe("revision selection", () => {
       expect.anything(),
     );
     expect(await screen.findByText("1 file")).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: `${OTHER.slice(0, 8)} changes` }),
+    ).toBeInTheDocument();
     expect(screen.getByText("Commit")).toBeInTheDocument();
   });
 

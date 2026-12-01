@@ -582,11 +582,15 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
             onClose={onClose}
           />
           <ViewerPane
-            path={committed.path}
-            compare={
-              committed.compare === undefined
-                ? undefined
-                : compareLabel(committed.compare, snapshot.view)
+            path={viewer.kind === "search" ? undefined : committed.path}
+            heading={
+              viewer.kind === "search"
+                ? "Search results"
+                : viewer.kind === "diff" &&
+                    !snapshot.view.target.working &&
+                    snapshot.view.target.oid
+                  ? `${shortOid(snapshot.view.target.oid)} changes`
+                  : undefined
             }
             view={committed.view ?? ""}
             content={viewer.kind === "file" ? viewer.content : undefined}
@@ -889,26 +893,6 @@ function revisionText(revision: Revision, view: ViewPayload): string {
       return `commit · ${shortOid(revision.oid)}`;
     case "expression":
       return revision.name;
-  }
-}
-
-/** The comparison range shown next to the Viewer path. */
-function compareLabel(compare: Comparison, view: ViewPayload): string {
-  switch (compare) {
-    case "worktree":
-      return "HEAD → disk";
-    case "staged":
-      return "HEAD → index";
-    case "unstaged":
-      return "index → disk";
-    case "untracked":
-      return "empty → disk";
-    case "conflict":
-      return "conflict versions → disk";
-    case "committed": {
-      const oid = shortOid(view.target.oid);
-      return view.target.oid === "" ? "empty → commit" : `${oid}^ → ${oid}`;
-    }
   }
 }
 
