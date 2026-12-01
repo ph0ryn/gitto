@@ -13,7 +13,7 @@ export function formatDateTime(seconds: number) {
 
 // Binary units match the "2 MiB" preview and "256 KiB" highlighting limits
 // stated elsewhere in the UI.
-const SIZE_UNITS = ["B", "KiB", "MiB"] as const;
+const SIZE_UNITS = ["B", "KiB", "MiB", "GiB"] as const;
 
 /** Content limit the server applies to previews and patches. */
 export const MAX_PREVIEW_BYTES = 2 * 1024 * 1024;

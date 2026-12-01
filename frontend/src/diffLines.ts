@@ -28,15 +28,18 @@ const C_ESCAPES: Record<string, number> = {
   "\\": 0x5c,
 };
 
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
 /** Returns the path as written when it is not a well-formed C-quoted string. */
 function unquotePath(value: string) {
   if (!value.startsWith('"')) return value;
   const bytes: number[] = [];
   for (let index = 1; index < value.length; index++) {
     const char = value[index];
-    if (char === '"') return new TextDecoder().decode(new Uint8Array(bytes));
+    if (char === '"') return textDecoder.decode(new Uint8Array(bytes));
     if (char !== "\\") {
-      bytes.push(...new TextEncoder().encode(char));
+      bytes.push(...textEncoder.encode(char));
       continue;
     }
     const octal = /^[0-7]{1,3}/.exec(value.slice(index + 1));
@@ -52,9 +55,13 @@ function unquotePath(value: string) {
   return value;
 }
 
-/** `---`/`+++` paths drop the `a/` or `b/` prefix and keep `/dev/null`. */
+/**
+ * `---`/`+++` paths drop the `a/` or `b/` prefix and keep `/dev/null`. Git ends a
+ * header path that contains a space with a TAB (to delimit a timestamp that some
+ * tools append), whether the path is written raw or C-quoted, so drop it first.
+ */
 function headerPath(text: string, prefix: string) {
-  const path = unquotePath(text.slice(4).replace(/\r$/, ""));
+  const path = unquotePath(text.slice(4).replace(/\r$/, "").replace(/\t$/, ""));
   if (path === "/dev/null" || !path.startsWith(prefix)) return path;
   return path.slice(prefix.length);
 }

@@ -552,7 +552,12 @@ export function useWorkspace() {
         signal,
       );
       if (signal.aborted) return;
-      setCommits((current) => [...current, ...data.commits]);
+      // A refresh may already have delivered these commits, so keep the first copy of
+      // each id to avoid duplicate list keys.
+      setCommits((current) => {
+        const loaded = new Set(current.map((commit) => commit.id));
+        return [...current, ...data.commits.filter((commit) => !loaded.has(commit.id))];
+      });
       setCommitTotal(data.total);
       setHistoryPages(Math.ceil((commits.length + data.commits.length) / 50));
       setHasMore(data.hasMore);

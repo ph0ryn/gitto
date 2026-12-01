@@ -172,6 +172,49 @@ describe("useWorkspaceRefresh", () => {
     expect(refresh).toHaveBeenCalledTimes(2);
   });
 
+  it("refreshes once when focus and visibility report the same return", async () => {
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    const refresh = vi.fn(async () => null);
+    render(<Probe refresh={refresh} />);
+
+    await act(async () => {
+      hidden.mockReturnValue(true);
+      fireEvent(document, new Event("visibilitychange"));
+      hidden.mockReturnValue(false);
+      fireEvent(document, new Event("visibilitychange"));
+      fireEvent(window, new Event("focus"));
+    });
+
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("resumes a queued refresh after the effect tears down mid-flight", async () => {
+    vi.stubGlobal("EventSource", FakeEventSource as unknown as typeof EventSource);
+    const pending: Array<(value: null) => void> = [];
+    const refresh = vi.fn(
+      () =>
+        new Promise<null>((resolve) => {
+          pending.push(resolve);
+        }),
+    );
+    const result = await mountRepository(<Probe refresh={refresh} />);
+
+    await act(async () => instances[0].change("version-1"));
+    await act(async () => instances[0].change("version-2"));
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    // Closing a view re-runs the effect and aborts the pass; the queued version survives.
+    result.rerender(
+      <RepositorySession>
+        <Probe refresh={refresh} openFilePath="README.md" />
+      </RepositorySession>,
+    );
+    expect(refresh).toHaveBeenCalledTimes(2);
+
+    await act(async () => pending[1](null));
+    expect(refresh).toHaveBeenCalledTimes(2);
+  });
+
   it("holds a repository change until the tab is visible again", async () => {
     vi.stubGlobal("EventSource", FakeEventSource as unknown as typeof EventSource);
     const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);

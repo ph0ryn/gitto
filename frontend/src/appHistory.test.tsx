@@ -76,6 +76,37 @@ describe("App history", () => {
     expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
   });
 
+  it("skips commits an overlapping page repeats when loading more", async () => {
+    const history = Array.from({ length: 98 }, (_, index) => ({
+      ...commits.commits[0],
+      id: `commit-${index}`,
+      summary: `Commit ${index}`,
+    }));
+    const fetchMock = installFetch();
+    const originalFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((input, init) => {
+      if (typeof input !== "string" || !input.startsWith("/api/commits"))
+        return originalFetch(input, init);
+      const offset = Number(new URL(input, "http://localhost").searchParams.get("offset"));
+      // Overlap the last commit of the previous page, as a concurrent refresh can.
+      const start = offset === 0 ? 0 : offset - 1;
+      return response({
+        commits: history.slice(start, start + 50),
+        total: history.length,
+        hasMore: start + 50 < history.length,
+      });
+    });
+    await act(async () => {
+      render(<App />);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    });
+
+    const pane = screen.getByRole("complementary", { name: "Commit history" });
+    expect(within(pane).getAllByRole("button")).toHaveLength(98);
+  });
+
   it("returns from a historical commit to the branch tip", async () => {
     const fetchMock = installFetch();
     const user = userEvent.setup();

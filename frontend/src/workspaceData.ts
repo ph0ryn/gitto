@@ -59,7 +59,9 @@ export async function loadFile(
     signal,
   );
   if (data.kind === "text") {
-    if (data.content === null) throw new Error("Text content is missing.");
+    // The server reports text it cannot send (for example a file it stopped at)
+    // without contents; the viewer explains it instead of the load failing.
+    if (data.content === null) return data;
     const count = Math.max(
       1,
       data.content.split("\n").length - Number(data.content.endsWith("\n")),

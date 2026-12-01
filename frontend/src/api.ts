@@ -25,13 +25,26 @@ export function apiPath(path: string): string {
   throw new Error("Open the repository URL printed by gitto.");
 }
 
+/** Body as JSON, or null when the response carries something else (an HTML error page). */
+async function readJson(response: Response): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch {
+    return null;
+  }
+}
+
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const url = apiPath(path);
   const response = await (options ? fetch(url, options) : fetch(url));
-  const data = (await response.json()) as T & { error?: string };
   options?.signal?.throwIfAborted();
-  if (!response.ok) throw new ApiError(data.error ?? `HTTP ${response.status}`, response.status);
-  return data;
+  if (!response.ok) {
+    const data = (await readJson(response)) as { error?: string } | null;
+    throw new ApiError(data?.error ?? `HTTP ${response.status}`, response.status);
+  }
+  const data = await readJson(response);
+  if (data === null) throw new ApiError(`HTTP ${response.status}`, response.status);
+  return data as T;
 }
 
 export function api<T>(path: string, signal?: AbortSignal): Promise<T> {

@@ -36,6 +36,17 @@ describe("Repository API", () => {
     expect(fetchMock).toHaveBeenCalledWith(`${base}/api/file?path=gone`, { signal });
   });
 
+  it("keeps the status when an error body is not JSON", async () => {
+    window.history.replaceState(null, "", `${base}/`);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response("<html>bad gateway</html>", {
+        status: 502,
+        headers: { "Content-Type": "text/html" },
+      }),
+    );
+    await expect(api("/api/repo")).rejects.toMatchObject({ message: "HTTP 502", status: 502 });
+  });
+
   it("marks lifecycle POSTs as gitto requests", async () => {
     window.history.replaceState(null, "", `${base}/`);
     const fetchMock = vi

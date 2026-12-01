@@ -3,13 +3,15 @@ import { describe, expect, it } from "vite-plus/test";
 import { lineChanges, parseDiff } from "./diffLines";
 
 describe("parseDiff", () => {
-  it("labels the file section with the raw header path, spaces included", () => {
+  it("drops the TAB git appends to a header path that contains a space", () => {
+    // Captured from `git diff`: the header path is followed by a TAB, which the
+    // reader must not treat as part of the name.
     const rows = parseDiff(
       [
         "diff --git a/src/we ird.txt b/src/we ird.txt",
         "index 1111111..2222222 100644",
-        "--- a/src/we ird.txt",
-        "+++ b/src/we ird.txt",
+        "--- a/src/we ird.txt\t",
+        "+++ b/src/we ird.txt\t",
         "@@ -1 +1 @@",
         "-old",
         "+new",
@@ -20,6 +22,15 @@ describe("parseDiff", () => {
     ]);
     expect(rows.at(-2)).toMatchObject({ text: "-old", oldLine: 1, newLine: null });
     expect(rows.at(-1)).toMatchObject({ text: "+new", oldLine: null, newLine: 1 });
+  });
+
+  it("keeps a header path without a space as written, with no TAB to drop", () => {
+    const rows = parseDiff(
+      ["diff --git a/plain.txt b/plain.txt", "--- a/plain.txt", "+++ b/plain.txt"].join("\n"),
+    );
+    expect(rows).toEqual([
+      { text: "plain.txt", oldLine: null, newLine: null, anchor: 0, file: true },
+    ]);
   });
 
   it("unquotes C-quoted header paths, including escapes and UTF-8 octal bytes", () => {
@@ -40,6 +51,17 @@ describe("parseDiff", () => {
       anchor: 0,
       file: true,
     });
+
+    // A quoted path that contains a space is also followed by a TAB.
+    expect(
+      parseDiff(
+        [
+          'diff --git "a/we\\"ird name.txt" "b/we\\"ird name.txt"',
+          '--- "a/we\\"ird name.txt"\t',
+          '+++ "b/we\\"ird name.txt"\t',
+        ].join("\n"),
+      )[0].text,
+    ).toBe('we"ird name.txt');
 
     expect(
       parseDiff(

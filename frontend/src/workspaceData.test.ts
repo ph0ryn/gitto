@@ -1,7 +1,32 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
-import { installFetch, registerCleanup, status } from "./appTestSetup";
-import { loadStatus } from "./workspaceData";
+import { installFetch, registerCleanup, response, status } from "./appTestSetup";
+import { EMPTY_STATUS, loadFile, loadStatus } from "./workspaceData";
+
+import type { TreeEntry } from "./types";
+
+describe("loadFile", () => {
+  registerCleanup();
+
+  it("hands text without contents to the viewer instead of failing the load", async () => {
+    const entry: TreeEntry = { name: "big.txt", path: "big.txt", kind: "blob", size: 4096 };
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (typeof input !== "string") throw new Error("expected a request URL");
+      if (input.startsWith("/api/file"))
+        return response({ path: "big.txt", kind: "text", content: null, size: 4096 });
+      throw new Error(`unexpected request: ${input}`);
+    });
+
+    await expect(loadFile(entry, "HEAD", EMPTY_STATUS, true)).resolves.toEqual({
+      path: "big.txt",
+      kind: "text",
+      content: null,
+      size: 4096,
+    });
+    // No line changes can be computed without contents, so the diff is not requested.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("loadStatus", () => {
   registerCleanup();

@@ -38,6 +38,9 @@ export function useWorkspaceRefresh({
   const changeVersion = useRepositoryChangeVersion();
   const appliedVersion = useRef<string | null>(null);
   const runRefresh = useRef<(() => Promise<void>) | null>(null);
+  // Kept across effect runs: a pass queued behind an in-flight refresh must survive
+  // the teardown that aborts it, and resume on the next effect run or notification.
+  const pendingRefresh = useRef(false);
 
   useEffect(() => {
     if (!enabled || !ready) {
@@ -46,21 +49,18 @@ export function useWorkspaceRefresh({
     }
     resetErrors();
     let disposed = false;
-    // A change notification that arrives while a refresh is in flight must not be
-    // dropped: the running refresh may predate it, so queue one more pass.
-    let pending = false;
 
     async function refreshWorkspace() {
       if (document.hidden) {
         // Returning to the page refreshes anyway, so a queued pass is redundant.
-        pending = false;
+        pendingRefresh.current = false;
         return;
       }
       if (controllers.current.workspace) {
-        pending = true;
+        pendingRefresh.current = true;
         return;
       }
-      pending = false;
+      pendingRefresh.current = false;
       const controller = new AbortController();
       controllers.current.workspace = controller;
       try {
@@ -74,22 +74,39 @@ export function useWorkspaceRefresh({
           });
         }
       } finally {
-        controllers.current.workspace = null;
-        if (!disposed && pending) void refreshWorkspace();
+        if (controllers.current.workspace === controller) controllers.current.workspace = null;
+        if (!disposed && pendingRefresh.current) void refreshWorkspace();
       }
     }
 
     runRefresh.current = refreshWorkspace;
 
-    function resume() {
+    // Returning to the tab reports visibility and focus separately; refreshing for
+    // each would run the same pass twice, so only the first one of a return counts.
+    let resumeApplied = false;
+
+    async function resume() {
       if (document.hidden) {
+        resumeApplied = false;
         controllers.current.workspace?.abort();
         controllers.current.preview?.abort();
-      } else void refreshWorkspace();
+        return;
+      }
+      if (resumeApplied) return;
+      resumeApplied = true;
+      try {
+        await refreshWorkspace();
+      } finally {
+        resumeApplied = false;
+      }
     }
 
-    if (changeVersion !== null && changeVersion !== appliedVersion.current) {
-      appliedVersion.current = changeVersion;
+    if (
+      pendingRefresh.current ||
+      (changeVersion !== null && changeVersion !== appliedVersion.current)
+    ) {
+      if (changeVersion !== null) appliedVersion.current = changeVersion;
+      pendingRefresh.current = false;
       void refreshWorkspace();
     }
     document.addEventListener("visibilitychange", resume);
@@ -97,7 +114,10 @@ export function useWorkspaceRefresh({
     return () => {
       disposed = true;
       runRefresh.current = null;
+      // Abort and forget the pass this run owns so a replacement run can start clean;
+      // its own `finally` must not clear the controller that run installs.
       controllers.current.workspace?.abort();
+      controllers.current.workspace = null;
       controllers.current.preview?.abort();
       document.removeEventListener("visibilitychange", resume);
       window.removeEventListener("focus", resume);
@@ -116,6 +136,11 @@ export function useWorkspaceRefresh({
 
   useEffect(() => {
     if (!enabled || !ready) return;
+    if (pendingRefresh.current) {
+      pendingRefresh.current = false;
+      void runRefresh.current?.();
+      return;
+    }
     if (changeVersion === null || changeVersion === appliedVersion.current) return;
     appliedVersion.current = changeVersion;
     void runRefresh.current?.();
