@@ -2,7 +2,7 @@ use super::{Error, Git, command, file, types::*};
 use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// `git diff --raw -z --abbrev=40` record: modes, object ids, letter, and paths.
 struct RawRecord {
@@ -18,6 +18,28 @@ struct NumStat {
     added: Option<usize>,
     deleted: Option<usize>,
     path: String,
+}
+
+/// Statistics of one `--no-index` buffer diff; `text` is false when the diff
+/// bytes are not UTF-8 and the file is reported as binary instead.
+struct BufferDiff {
+    additions: usize,
+    deletions: usize,
+    text: bool,
+}
+
+/// How one patch line was appended to the result.
+enum PatchLine {
+    Appended,
+    Truncated,
+    NotText,
+}
+
+/// How the body of one `diff --git` section ended.
+enum Section {
+    Appended,
+    Truncated,
+    NotText,
 }
 
 /// One unmerged path, with the "ours" blob for unstaged comparisons.
@@ -138,16 +160,35 @@ impl Drop for TempFile {
     }
 }
 
+/// Write one temporary file for a buffer diff. The name is unpredictable and
+/// the file is created exclusively (`O_EXCL`) with owner-only permissions, so a
+/// symlink placed in the temporary directory beforehand cannot redirect it.
 async fn write_temp_file(bytes: &[u8]) -> Result<TempFile, Error> {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let name = format!(
-        "gitto-diff-{}-{:x}",
-        std::process::id(),
-        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-    );
-    let path = std::env::temp_dir().join(name);
-    tokio::fs::write(&path, bytes).await?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let (file, path) = loop {
+        let path = std::env::temp_dir().join(format!("gitto-diff-{}", temp_file_token()?));
+        match options.open(&path) {
+            Ok(file) => break (file, path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let mut file = tokio::fs::File::from_std(file);
+    file.write_all(bytes).await?;
     Ok(TempFile(path))
+}
+
+/// Random token for a temporary file name; an attacker cannot pre-create it.
+fn temp_file_token() -> Result<String, Error> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| Error::Io(std::io::Error::other(error)))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 impl Git {
@@ -305,6 +346,19 @@ impl Git {
         let numstat = self.capture(&numstat_args).await?;
         let records = parse_raw_records(&raw)?;
         let stats = parse_numstat(&numstat)?;
+        // Unmerged paths can be reported by `--raw` as `U` records without a
+        // matching `--numstat` record, so they are excluded before the counts
+        // are compared; otherwise one conflict would fail the whole diff.
+        let records: Vec<RawRecord> = records
+            .into_iter()
+            .filter(|record| {
+                !conflicts.contains(&record.new_path) && !conflicts.contains(&record.old_path)
+            })
+            .collect();
+        let stats: Vec<NumStat> = stats
+            .into_iter()
+            .filter(|stat| !conflicts.contains(&stat.path))
+            .collect();
         if records.len() != stats.len() {
             return Err(Error::Unsupported("Git diff output is inconsistent".into()));
         }
@@ -319,10 +373,7 @@ impl Git {
             if record.new_path != stat.path {
                 return Err(Error::Unsupported("Git diff output is inconsistent".into()));
             }
-            if record.letter == b'U'
-                || conflicts.contains(&record.new_path)
-                || conflicts.contains(&record.old_path)
-            {
+            if record.letter == b'U' {
                 continue;
             }
             let (status, renamed) = match record.letter {
@@ -364,6 +415,8 @@ impl Git {
             new_oid,
         } in pending
         {
+            // Objects the repository no longer has count as empty, so only the
+            // side that does exist can push the entry over the size limit.
             let old_size = if zero_oid(&old_oid) {
                 0
             } else {
@@ -440,13 +493,17 @@ impl Git {
             }
             super::validate_path(&path, false)?;
             let full = self.root().join(&path);
-            let metadata = tokio::fs::symlink_metadata(&full).await?;
+            // A listed path can be gone or unreadable, and directories can appear
+            // between the listing and the stat; neither may fail the whole diff.
+            let Ok(metadata) = tokio::fs::symlink_metadata(&full).await else {
+                continue;
+            };
             let (mode, target): (u32, Option<Vec<u8>>) = if metadata.file_type().is_symlink() {
                 let target = tokio::fs::read_link(&full).await?;
                 let target = super::path_text(&target)?.as_bytes().to_vec();
                 (0o120000, Some(target))
             } else if !metadata.is_file() {
-                return Err(Error::Invalid("Expected a regular file or symlink".into()));
+                continue;
             } else {
                 #[cfg(unix)]
                 let executable = metadata.permissions().mode() & 0o111 != 0;
@@ -468,7 +525,7 @@ impl Git {
                         .await?;
                 }
             }
-            entries.push(untracked_entry(path, mode, &bytes, size, build_patch)?);
+            entries.push(untracked_entry(path, mode, &bytes, size, build_patch));
         }
         Ok(entries)
     }
@@ -528,7 +585,7 @@ impl Git {
             match &entry.patch {
                 Some(text) => {
                     for line in text.split_inclusive('\n') {
-                        if !append_patch_line(&mut result, line.as_bytes())? {
+                        if !append_patch_text(&mut result, line) {
                             truncated = true;
                             break;
                         }
@@ -552,21 +609,27 @@ impl Git {
                         discard_section(stream).await?;
                         continue;
                     }
-                    if !append_patch_line(&mut result, &header)? {
+                    let start = result.patch.len();
+                    let header = std::str::from_utf8(&header)
+                        .map_err(|_| Error::Unsupported("Git diff output is malformed".into()))?;
+                    if !append_patch_text(&mut result, header) {
                         truncated = true;
                         break;
                     }
-                    loop {
-                        let Some(line) = stream.next_line().await? else {
-                            break;
-                        };
-                        if is_boundary(&line) {
-                            stream.push_back(line);
-                            break;
-                        }
-                        if !append_patch_line(&mut result, &line)? {
+                    match append_section(stream, &mut result, start).await? {
+                        Section::Appended => {}
+                        Section::Truncated => {
                             truncated = true;
                             break;
+                        }
+                        Section::NotText => {
+                            // Non-UTF-8 text is a file Git calls text but the
+                            // JSON API cannot carry; show it as binary instead
+                            // of failing the whole diff.
+                            discard_section(stream).await?;
+                            if let Some(file) = result.files.last_mut() {
+                                file.binary = true;
+                            }
                         }
                     }
                 }
@@ -658,7 +721,7 @@ impl Git {
                 .unwrap_or_default()
                 .as_bytes()
                 .to_vec();
-            let additions = self
+            let diff = self
                 .buffer_diff(
                     &path,
                     &old_bytes,
@@ -668,8 +731,9 @@ impl Git {
                     result,
                 )
                 .await?;
-            entry.additions = additions.0;
-            entry.deletions = additions.1;
+            entry.additions = diff.additions;
+            entry.deletions = diff.deletions;
+            entry.binary = !diff.text;
             result.files.push(entry);
             if result.truncated {
                 break;
@@ -688,7 +752,7 @@ impl Git {
         new_exists: bool,
         append: bool,
         result: &mut DiffResult,
-    ) -> Result<(usize, usize), Error> {
+    ) -> Result<BufferDiff, Error> {
         let old = write_temp_file(old_bytes).await?;
         let old_path = old.0.to_string_lossy().into_owned();
         // Use the real worktree file when possible so the patch shows the
@@ -711,10 +775,15 @@ impl Git {
             "--no-textconv",
             "--no-indent-heuristic",
             "--no-color",
+            // `diff.mnemonicPrefix` must not change the header sides.
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             old_path.as_str(),
             new_path.as_str(),
         ];
         let mut stream = self.stream(&args).await?;
+        let start = result.patch.len();
+        let mut text = true;
         let mut additions = 0;
         let mut deletions = 0;
         while let Some(line) = stream.next_line().await? {
@@ -722,16 +791,30 @@ impl Git {
                 additions += added;
                 deletions += deleted;
             }
-            if append && !append_patch_line(result, &line)? {
-                result.truncated = true;
-                break;
+            if !append || !text {
+                continue;
+            }
+            match append_patch_line(result, &line) {
+                PatchLine::Appended => {}
+                PatchLine::Truncated => {
+                    result.truncated = true;
+                    break;
+                }
+                PatchLine::NotText => {
+                    result.patch.truncate(start);
+                    text = false;
+                }
             }
         }
         if !result.truncated {
             // `diff --no-index` reports differences with exit status 1.
             stream.wait_ok(&[0, 1]).await?;
         }
-        Ok((additions, deletions))
+        Ok(BufferDiff {
+            additions,
+            deletions,
+            text,
+        })
     }
 }
 
@@ -801,8 +884,8 @@ fn parse_raw_records(output: &[u8]) -> Result<Vec<RawRecord>, Error> {
     Ok(records)
 }
 
-/// Parse `cat-file --batch-check` lines: `<oid> <type> <size>`, with
-/// `<oid> missing` for absent objects.
+/// Parse `cat-file --batch-check` records: `<oid> <type> <size>`, and
+/// `<spec> missing` for absent objects.
 fn parse_batch_check(output: &[u8]) -> Result<HashMap<String, u64>, Error> {
     let mut sizes = HashMap::new();
     for line in output.split(|&byte| byte == b'\n') {
@@ -813,7 +896,10 @@ fn parse_batch_check(output: &[u8]) -> Result<HashMap<String, u64>, Error> {
         let size = fields.next().unwrap_or_default();
         let object_type = fields.next().unwrap_or_default();
         let oid = fields.next().unwrap_or_default();
-        if object_type == b"missing" {
+        // An absent object has no type or size, only `<spec> missing`; a record
+        // without all three fields cannot be attributed. Both are skipped so the
+        // diff still shows the path with an empty side.
+        if size == b"missing" || object_type.is_empty() || oid.is_empty() {
             continue;
         }
         sizes.insert(
@@ -1008,17 +1094,18 @@ fn untracked_entry(
     bytes: &[u8],
     size: u64,
     build_patch: bool,
-) -> Result<DiffEntry, Error> {
+) -> DiffEntry {
     let binary = file::binary_content(bytes);
     let too_large = !binary && size > MAX_CONTENT as u64;
     let text = if !binary && size <= MAX_CONTENT as u64 {
-        match std::str::from_utf8(bytes) {
-            Ok(text) => Some(text),
-            Err(_) => return Err(Error::Unsupported("Diff text is not UTF-8".into())),
-        }
+        std::str::from_utf8(bytes).ok()
     } else {
         None
     };
+    // Git calls a NUL-free file text whatever its encoding, but non-UTF-8 bytes
+    // cannot travel through the JSON API; show such a file as binary instead of
+    // failing the whole diff.
+    let binary = binary || (text.is_none() && size <= MAX_CONTENT as u64);
     let additions = text
         .as_ref()
         .map_or(0, |text| text.split_inclusive('\n').count());
@@ -1031,7 +1118,7 @@ fn untracked_entry(
             text_untracked_patch(&path, mode, bytes, text.unwrap_or_default())
         }
     });
-    Ok(DiffEntry {
+    DiffEntry {
         path,
         old_path: None,
         status: "untracked",
@@ -1040,7 +1127,7 @@ fn untracked_entry(
         binary,
         too_large,
         patch,
-    })
+    }
 }
 
 /// Unified diff body of a new file, in the form `git diff` prints for an
@@ -1154,15 +1241,51 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 }
 
 /// Append one patch line, stopping at the global size limit.
-fn append_patch_line(result: &mut DiffResult, line: &[u8]) -> Result<bool, Error> {
-    let text = std::str::from_utf8(line)
-        .map_err(|_| Error::Unsupported("Diff text is not UTF-8".into()))?;
+fn append_patch_line(result: &mut DiffResult, line: &[u8]) -> PatchLine {
+    let Ok(text) = std::str::from_utf8(line) else {
+        return PatchLine::NotText;
+    };
+    if append_patch_text(result, text) {
+        PatchLine::Appended
+    } else {
+        PatchLine::Truncated
+    }
+}
+
+/// Append already valid UTF-8 patch text; `false` at the global size limit.
+fn append_patch_text(result: &mut DiffResult, text: &str) -> bool {
     if result.patch.len() + text.len() > MAX_CONTENT {
         result.truncated = true;
-        return Ok(false);
+        return false;
     }
     result.patch.push_str(text);
-    Ok(true)
+    true
+}
+
+/// Append the body of the current section; `NotText` rolls back what was added
+/// and leaves the stream inside the section for `discard_section`.
+async fn append_section(
+    stream: &mut command::LineStream,
+    result: &mut DiffResult,
+    start: usize,
+) -> Result<Section, Error> {
+    loop {
+        let Some(line) = stream.next_line().await? else {
+            return Ok(Section::Appended);
+        };
+        if is_boundary(&line) {
+            stream.push_back(line);
+            return Ok(Section::Appended);
+        }
+        match append_patch_line(result, &line) {
+            PatchLine::Appended => {}
+            PatchLine::Truncated => return Ok(Section::Truncated),
+            PatchLine::NotText => {
+                result.patch.truncate(start);
+                return Ok(Section::NotText);
+            }
+        }
+    }
 }
 
 /// Line counts from a hunk header (`@@ -a[,b] +c[,d] @@`).
@@ -1220,8 +1343,8 @@ mod tests {
         binary: bool,
         too_large: bool,
     ) {
-        let full = untracked_entry(path.to_owned(), 0o100644, bytes, size, true).unwrap();
-        let stats = untracked_entry(path.to_owned(), 0o100644, bytes, size, false).unwrap();
+        let full = untracked_entry(path.to_owned(), 0o100644, bytes, size, true);
+        let stats = untracked_entry(path.to_owned(), 0o100644, bytes, size, false);
         assert!(full.patch.is_some(), "{path}");
         assert!(stats.patch.is_none(), "{path}");
         assert_eq!(entry_stats(&stats), entry_stats(&full), "{path}");
@@ -1238,13 +1361,90 @@ mod tests {
         assert_stats_only_matches("last.txt", b"one", 3, 1, false, false);
         assert_stats_only_matches("image.bin", b"\0\x01\x02", 3, 0, true, false);
         assert_stats_only_matches("large.txt", b"x\n", MAX_CONTENT as u64 + 1, 0, false, true);
+        // Shift_JIS "テスト" is text without a NUL byte, but not UTF-8.
+        assert_stats_only_matches("legacy.txt", b"\x83e\x83X\x83g\n", 7, 0, true, false);
+    }
+
+    #[test]
+    fn non_utf8_untracked_files_become_binary_entries() {
+        let bytes = b"\x83e\x83X\x83g\n";
+        let entry = untracked_entry(
+            "legacy.txt".into(),
+            0o100644,
+            bytes,
+            bytes.len() as u64,
+            true,
+        );
+        assert!(entry.binary);
+        assert!(!entry.too_large);
+        let patch = entry.patch.expect("patch");
+        assert!(patch.contains("Binary files /dev/null and b/legacy.txt differ"));
+    }
+
+    #[test]
+    fn batch_check_records_keep_sizes_and_skip_missing_objects() {
+        let sizes = parse_batch_check(
+            b"1111111111111111111111111111111111111111 blob 12\n\
+              2222222222222222222222222222222222222222 missing\n\
+               blob 3\n",
+        )
+        .expect("sizes");
+        assert_eq!(
+            sizes.get("1111111111111111111111111111111111111111"),
+            Some(&12)
+        );
+        assert!(!sizes.contains_key("2222222222222222222222222222222222222222"));
+        // Records without an object id cannot be attributed and are dropped.
+        assert!(!sizes.contains_key(""));
+        assert_eq!(sizes.len(), 1);
+        assert!(parse_batch_check(b"1111 blob x\n").is_err());
+    }
+
+    #[test]
+    fn patch_lines_report_non_utf8_text_instead_of_failing() {
+        let mut result = DiffResult {
+            patch: "kept\n".into(),
+            files: Vec::new(),
+            truncated: false,
+        };
+        assert!(matches!(
+            append_patch_line(&mut result, b"+ascii\n"),
+            PatchLine::Appended
+        ));
+        assert!(matches!(
+            append_patch_line(&mut result, b"-\x83e\n"),
+            PatchLine::NotText
+        ));
+        assert!(matches!(
+            append_patch_line(&mut result, b"+ascii\n"),
+            PatchLine::Appended
+        ));
+        assert_eq!(result.patch, "kept\n+ascii\n+ascii\n");
+        assert!(!result.truncated);
+    }
+
+    #[tokio::test]
+    async fn temporary_files_are_private_and_unique() {
+        let first = write_temp_file(b"one").await.expect("first");
+        let second = write_temp_file(b"two").await.expect("second");
+        assert_ne!(first.0, second.0);
+        assert_eq!(tokio::fs::read(&first.0).await.expect("read"), b"one");
+        assert_eq!(tokio::fs::read(&second.0).await.expect("read"), b"two");
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::metadata(&first.0)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
 
     #[test]
     fn full_untracked_entries_keep_the_unified_diff_patch() {
         let bytes = b"one\ntwo\n";
-        let entry = untracked_entry("new.txt".into(), 0o100755, bytes, bytes.len() as u64, true)
-            .expect("entry");
+        let entry = untracked_entry("new.txt".into(), 0o100755, bytes, bytes.len() as u64, true);
         let patch = entry.patch.expect("patch");
         assert!(
             patch.starts_with(

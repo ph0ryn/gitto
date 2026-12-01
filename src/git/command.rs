@@ -62,8 +62,21 @@ async fn pipes(child: &mut tokio::process::Child) -> Pipes {
     }
 }
 
+/// Environment variables that would point `git` at another repository, object
+/// store, or index than the worktree this handle was opened for.
+const REMOVED_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+];
+
 impl Git {
-    /// Build one read-only `git` invocation in the repository.
+    /// Build one read-only `git` invocation in the repository. The environment
+    /// is isolated so a shared daemon never reads another repository's objects
+    /// or configuration, and paths from the API are always literal names.
     fn command(&self, args: &[&str]) -> tokio::process::Command {
         let mut command = tokio::process::Command::new("git");
         command
@@ -72,13 +85,21 @@ impl Git {
             .args(args)
             .current_dir(self.root())
             .env("GIT_OPTIONAL_LOCKS", "0")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_LITERAL_PATHSPECS", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        for name in REMOVED_ENV {
+            command.env_remove(name);
+        }
+        // `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*` and the config file overrides
+        // form a family of generated names.
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("GIT_CONFIG_") {
+                command.env_remove(name);
+            }
+        }
         command
     }
 
@@ -263,5 +284,34 @@ mod tests {
     #[test]
     fn plain_message_keeps_the_last_git_line() {
         assert_eq!(plain_message("warning: hi\nfatal: boom\n"), "fatal: boom");
+    }
+
+    #[test]
+    fn commands_isolate_the_repository_and_take_literal_paths() {
+        let command = Git::open(".").command(&["status"]);
+        let envs: Vec<(String, Option<String>)> = command
+            .as_std()
+            .get_envs()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        let value = |name: &str| {
+            envs.iter()
+                .find(|(key, _)| key == name)
+                .and_then(|(_, value)| value.clone())
+        };
+        assert_eq!(value("GIT_OPTIONAL_LOCKS").as_deref(), Some("0"));
+        assert_eq!(value("GIT_LITERAL_PATHSPECS").as_deref(), Some("1"));
+        for name in REMOVED_ENV {
+            assert!(
+                envs.iter()
+                    .any(|(key, value)| key == name && value.is_none()),
+                "{name} is not removed"
+            );
+        }
     }
 }
