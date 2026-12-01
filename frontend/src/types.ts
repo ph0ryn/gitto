@@ -32,7 +32,17 @@ export type DiffFile = DiffStats & {
   status: string;
   tooLarge: boolean;
 };
-export type DiffView = { patch: string; files: DiffFile[]; truncated: boolean };
+export type DiffLineKind = "context" | "added" | "deleted" | "nonewline";
+export type DiffLine = { kind: DiffLineKind; text: string };
+export type DiffHunk = {
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: DiffLine[];
+};
+export type FileDiff = DiffFile & { hunks: DiffHunk[] };
+export type DiffView = { files: FileDiff[]; truncated: boolean };
 export type ChangeSource = "staged" | "unstaged" | "untracked" | "commit";
 export type ChangeEntry = {
   path: string;

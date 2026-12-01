@@ -147,6 +147,8 @@ pub struct WorkingStatus {
     pub conflicts: Vec<Change>,
 }
 
+/// Statistics of one changed file; the same shape the status and history
+/// listings carry.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiffFile {
@@ -159,10 +161,55 @@ pub struct DiffFile {
     pub too_large: bool,
 }
 
+/// One changed file in a diff, with its statistics and structured hunks.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDiff {
+    #[serde(flatten)]
+    pub file: DiffFile,
+    pub hunks: Vec<DiffHunk>,
+}
+
+impl FileDiff {
+    pub fn new(file: DiffFile) -> Self {
+        Self {
+            file,
+            hunks: Vec::new(),
+        }
+    }
+}
+
+/// One `@@ -old_start,old_lines +new_start,new_lines @@` range and its lines.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffHunk {
+    pub old_start: usize,
+    pub old_lines: usize,
+    pub new_start: usize,
+    pub new_lines: usize,
+    pub lines: Vec<DiffLine>,
+}
+
+/// One hunk line without its patch prefix or trailing newline.
+#[derive(Clone, Serialize)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiffLineKind {
+    Context,
+    Added,
+    Deleted,
+    /// `\ No newline at end of file` after the previous line.
+    NoNewline,
+}
+
 #[derive(Serialize)]
 pub struct DiffResult {
-    pub patch: String,
-    pub files: Vec<DiffFile>,
+    pub files: Vec<FileDiff>,
     pub truncated: bool,
 }
 

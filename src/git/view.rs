@@ -163,8 +163,14 @@ impl Git {
                 stats_only: false,
             })
             .await?;
-        let truncated = diff.truncated || diff.files.iter().any(|file| file.too_large);
-        Ok((line_changes(&diff.patch, line_count(text)), truncated))
+        let truncated = diff.truncated || diff.files.iter().any(|file| file.file.too_large);
+        Ok((
+            line_changes(
+                diff.files.iter().flat_map(|file| &file.hunks),
+                line_count(text),
+            ),
+            truncated,
+        ))
     }
 
     /// Whether a worktree-relative path exists, without following a symlink.
@@ -247,17 +253,15 @@ fn line_count(text: &str) -> usize {
         .max(1)
 }
 
-/// Changed-line marks for a single-file patch, anchored to the new side.
-///
-/// This is the string-patch adapter. Structured hunks can replace its body
-/// without changing how the file view reports line marks.
-fn line_changes(patch: &str, line_count: usize) -> Vec<LineChange> {
+/// Changed-line marks for one file, anchored to the new side of each hunk.
+fn line_changes<'a>(
+    hunks: impl IntoIterator<Item = &'a DiffHunk>,
+    line_count: usize,
+) -> Vec<LineChange> {
     let mut changes = Vec::new();
     let mut deleted = 0usize;
     let mut anchor = 0usize;
     let mut added: Vec<usize> = Vec::new();
-    let mut old_line: Option<usize> = None;
-    let mut new_line: Option<usize> = None;
 
     fn flush(
         changes: &mut Vec<LineChange>,
@@ -302,69 +306,30 @@ fn line_changes(patch: &str, line_count: usize) -> Vec<LineChange> {
         added.clear();
     }
 
-    let mut lines: Vec<&str> = patch.split('\n').collect();
-    if lines.last() == Some(&"") {
-        lines.pop();
-    }
-    for text in lines {
-        if text.starts_with("diff --git ") {
-            old_line = None;
-            new_line = None;
-            continue;
-        }
-        if old_line.is_none()
-            && new_line.is_none()
-            && (text.starts_with("index ") || text.starts_with("--- "))
-        {
-            continue;
-        }
-        if let Some((old, new)) = parse_hunk(text) {
-            flush(&mut changes, &mut deleted, anchor, &mut added, line_count);
-            old_line = Some(old);
-            new_line = Some(new);
-            continue;
-        }
-        if let (Some(old), Some(new)) = (old_line, new_line) {
-            if text.starts_with('-') {
-                if deleted == 0 {
-                    anchor = new;
+    for hunk in hunks {
+        let mut new_line = hunk.new_start + usize::from(hunk.new_lines == 0);
+        for line in &hunk.lines {
+            match line.kind {
+                DiffLineKind::Deleted => {
+                    if deleted == 0 {
+                        anchor = new_line;
+                    }
+                    deleted += 1;
                 }
-                deleted += 1;
-                old_line = Some(old + 1);
-                continue;
-            }
-            if text.starts_with('+') {
-                added.push(new);
-                new_line = Some(new + 1);
-                continue;
-            }
-            if text.starts_with(' ') {
-                old_line = Some(old + 1);
-                new_line = Some(new + 1);
+                DiffLineKind::Added => {
+                    added.push(new_line);
+                    new_line += 1;
+                }
+                DiffLineKind::Context => {
+                    flush(&mut changes, &mut deleted, anchor, &mut added, line_count);
+                    new_line += 1;
+                }
+                DiffLineKind::NoNewline => {}
             }
         }
-        if !text.starts_with("\\ No newline at end of file") {
-            flush(&mut changes, &mut deleted, anchor, &mut added, line_count);
-        }
+        flush(&mut changes, &mut deleted, anchor, &mut added, line_count);
     }
-    flush(&mut changes, &mut deleted, anchor, &mut added, line_count);
     changes
-}
-
-/// Start lines of one `@@ -old +new @@` hunk header, with an empty new side
-/// starting after its preceding line.
-fn parse_hunk(text: &str) -> Option<(usize, usize)> {
-    let rest = text.strip_prefix("@@ -")?;
-    let (old, rest) = rest.split_once(' ')?;
-    let old = old.split(',').next()?.parse().ok()?;
-    let rest = rest.strip_prefix('+')?;
-    let (new, _) = rest.split_once(" @@")?;
-    let (new, count) = match new.split_once(',') {
-        Some((start, count)) => (start, Some(count)),
-        None => (new, None),
-    };
-    let new = new.parse::<usize>().ok()? + usize::from(count == Some("0"));
-    Some((old, new))
 }
 
 #[cfg(test)]
@@ -415,22 +380,43 @@ mod tests {
         );
     }
 
+    fn hunk(new_start: usize, kinds: &[DiffLineKind]) -> DiffHunk {
+        DiffHunk {
+            old_start: 1,
+            old_lines: kinds
+                .iter()
+                .filter(|&&kind| matches!(kind, DiffLineKind::Context | DiffLineKind::Deleted))
+                .count(),
+            new_start,
+            new_lines: kinds
+                .iter()
+                .filter(|&&kind| matches!(kind, DiffLineKind::Context | DiffLineKind::Added))
+                .count(),
+            lines: kinds
+                .iter()
+                .map(|&kind| DiffLine {
+                    kind,
+                    text: String::new(),
+                })
+                .collect(),
+        }
+    }
+
     #[test]
-    fn line_marks_follow_the_single_file_patch_adapter() {
-        let patch = [
-            "@@ -1,4 +1,4 @@",
-            " unchanged",
-            "-old",
-            "+new",
-            "+extra",
-            " context",
-            "-removed",
-            "@@ -10 +10,0 @@",
-            "-last",
-        ]
-        .join("\n");
+    fn line_marks_follow_hunk_ranges() {
+        use DiffLineKind::{Added, Context, Deleted, NoNewline};
+
         assert_eq!(
-            line_changes(&patch, 9),
+            line_changes(
+                &[
+                    hunk(
+                        1,
+                        &[Context, Deleted, Added, NoNewline, Added, Context, Deleted]
+                    ),
+                    hunk(10, &[Deleted])
+                ],
+                9
+            ),
             vec![
                 LineChange {
                     line: 2,
@@ -459,7 +445,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            line_changes("@@ -1,2 +0,0 @@\n-one\n-two\n", 1),
+            line_changes(&[hunk(0, &[Deleted, Deleted])], 1),
             vec![LineChange {
                 line: 1,
                 end_line: None,
@@ -468,7 +454,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            line_changes("@@ -5 +4,0 @@\n-deleted\n", 8),
+            line_changes(&[hunk(4, &[Deleted])], 8),
             vec![LineChange {
                 line: 5,
                 end_line: None,
@@ -477,7 +463,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            line_changes("@@ -0,0 +1,3 @@\n+one\n+two\n+three\n", 3),
+            line_changes(&[hunk(1, &[Added, Added, Added])], 3),
             vec![LineChange {
                 line: 1,
                 end_line: Some(3),

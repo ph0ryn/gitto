@@ -1,13 +1,13 @@
 import { useMemo, useRef, useState, type CSSProperties } from "react";
 
-import { parseDiff, type DiffLine } from "./diffLines";
+import { hunkRows, type DiffRow } from "./diffLines";
 import { formatBytes, MAX_PREVIEW_BYTES } from "./formatters";
 import { highlightCode, MAX_HIGHLIGHT_BYTES } from "./syntaxHighlight";
 
 import type { DiffView } from "./types";
 
-// Render 1,000 source lines at a time so a huge patch stays responsive while the
-// reader can still page through the whole patch already fetched from the server.
+// Render 1,000 source lines at a time so a huge diff stays responsive while the
+// reader can still page through the whole diff already fetched from the server.
 const MAX_DIFF_LINES = 1000;
 
 function formatCount(value: number) {
@@ -29,87 +29,131 @@ function highlightLines(lines: string[], path: string, enabled: boolean) {
     });
 }
 
-function prepareDiff(view: DiffView, limit: number) {
-  const parsed = parseDiff(view.patch);
-  const totalLines = parsed.filter((row) => row.oldLine !== null || row.newLine !== null).length;
-  const linesTruncated = totalLines > limit;
-  const groups: { path: string; rows: DiffLine[] }[] = [];
-  const highlighting = new TextEncoder().encode(view.patch).length <= MAX_HIGHLIGHT_BYTES;
-  let lines = 0;
-  for (const row of parsed) {
-    if (row.oldLine !== null || row.newLine !== null) {
-      if (lines === limit) break;
-      lines++;
-    }
-    if (row.file) groups.push({ path: row.text, rows: [] });
-    else if (
-      row.oldLine !== null ||
-      row.newLine !== null ||
-      row.text.startsWith("@@ ") ||
-      row.text.startsWith("\\ No newline at end of file")
-    ) {
-      if (groups.length === 0) groups.push({ path: view.files[0]?.path ?? "Diff", rows: [] });
-      groups[groups.length - 1].rows.push(row);
-    }
-  }
-  const prepared = groups
-    .filter(
-      ({ rows }) =>
-        !(view.truncated || linesTruncated) ||
-        rows.some((row) => row.oldLine !== null || row.newLine !== null),
-    )
-    .map(({ path, rows }) => {
-      const hunks: DiffLine[][] = [];
-      for (const row of rows) {
-        if (hunks.length === 0 || row.text.startsWith("@@ ")) hunks.push([]);
-        hunks[hunks.length - 1].push(row);
-      }
-      return {
-        path,
-        digits: rows.reduce(
-          (digits, row) =>
-            Math.max(digits, String(row.oldLine ?? "").length, String(row.newLine ?? "").length),
-          3,
-        ),
-        rows: hunks.flatMap((hunk) => {
-          const old = highlightLines(
-            hunk.filter((row) => row.oldLine !== null).map((row) => row.text.slice(1)),
-            path,
-            highlighting,
-          );
-          const next = highlightLines(
-            hunk.filter((row) => row.newLine !== null).map((row) => row.text.slice(1)),
-            path,
-            highlighting,
-          );
-          let oldIndex = 0;
-          let newIndex = 0;
-          return hunk.map((row) => {
-            const oldHtml = row.oldLine === null ? null : old[oldIndex++];
-            const newHtml = row.newLine === null ? null : next[newIndex++];
-            return { ...row, html: newHtml ?? oldHtml };
-          });
-        }),
-      };
-    });
-  return { groups: prepared, highlighting, linesTruncated, totalLines };
+type ViewRow = DiffRow & { html: string | null };
+type ViewGroup = { path: string; oldPath: string | null; digits: number; rows: ViewRow[] };
+type PreparedDiff = {
+  groups: ViewGroup[];
+  highlighting: boolean;
+  linesTruncated: boolean;
+  totalLines: number;
+};
+
+function sourceLineCount(view: DiffView) {
+  let total = 0;
+  for (const file of view.files)
+    for (const hunk of file.hunks)
+      for (const line of hunk.lines) if (line.kind !== "nonewline") total++;
+  return total;
 }
 
-type PreparedDiff = ReturnType<typeof prepareDiff>;
+function highlightingEnabled(view: DiffView) {
+  const encoder = new TextEncoder();
+  let bytes = 0;
+  for (const file of view.files) {
+    for (const hunk of file.hunks) {
+      for (const line of hunk.lines) {
+        bytes += encoder.encode(line.text).length + 1;
+        if (bytes > MAX_HIGHLIGHT_BYTES) return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Each side of a hunk is highlighted on its own so removed lines cannot open a
+// syntax span in the added side. Line numbers were already derived by hunkRows.
+function highlightRows(rows: ViewRow[], path: string, highlighting: boolean) {
+  const old = highlightLines(
+    rows.filter((row) => row.oldLine !== null).map((row) => row.text),
+    path,
+    highlighting,
+  );
+  const next = highlightLines(
+    rows.filter((row) => row.newLine !== null).map((row) => row.text),
+    path,
+    highlighting,
+  );
+  let oldIndex = 0;
+  let newIndex = 0;
+  return rows.map((row) => {
+    const oldHtml = row.oldLine === null ? null : old[oldIndex++];
+    const newHtml = row.newLine === null ? null : next[newIndex++];
+    return { ...row, html: newHtml ?? oldHtml };
+  });
+}
+
+function prepareDiff(view: DiffView, limit: number): PreparedDiff {
+  const totalLines = sourceLineCount(view);
+  const linesTruncated = totalLines > limit;
+  const highlighting = highlightingEnabled(view);
+  const groups: ViewGroup[] = [];
+  let lines = 0;
+  let stopped = false;
+  for (const file of view.files) {
+    if (stopped) break;
+    if (file.hunks.length === 0) continue;
+    const hunks: ViewRow[][] = [];
+    for (const hunk of file.hunks) {
+      const rows: ViewRow[] = hunkRows(hunk).map((row) => ({ ...row, html: null }));
+      const kept: ViewRow[] = [];
+      for (const row of rows) {
+        if (row.kind !== "nonewline") {
+          if (lines === limit) {
+            stopped = true;
+            break;
+          }
+          lines++;
+        }
+        kept.push(row);
+      }
+      if (kept.length > 0) hunks.push(kept);
+      if (stopped) break;
+    }
+    const hasSource = hunks.some((rows) => rows.some((row) => row.kind !== "nonewline"));
+    if (!hasSource && linesTruncated) continue;
+    const digits = hunks.reduce(
+      (digits, rows) =>
+        rows.reduce(
+          (digits, row) =>
+            Math.max(digits, String(row.oldLine ?? "").length, String(row.newLine ?? "").length),
+          digits,
+        ),
+      3,
+    );
+    groups.push({
+      path: file.path,
+      oldPath: file.oldPath,
+      digits,
+      rows: hunks.flatMap((rows, index) => [
+        ...(index === 0
+          ? []
+          : [
+              {
+                kind: "gap" as const,
+                text: "",
+                oldLine: null,
+                newLine: null,
+                anchor: 0,
+                html: null,
+              },
+            ]),
+        ...highlightRows(rows, file.path, highlighting),
+      ]),
+    });
+  }
+  return { groups, highlighting, linesTruncated, totalLines };
+}
 
 export default function DiffViewer({ view }: { view: DiffView }) {
-  // Polling rebuilds the view object without changing its content, so identity and the
-  // cache key stay content-based. Both are memoized: concatenating the whole patch on
-  // every render would copy a 2 MiB patch twice per render.
-  const firstPath = view.files[0]?.path ?? "";
-  const identity = useMemo(() => `${firstPath}\u0000${view.patch}`, [firstPath, view.patch]);
+  // Polling rebuilds the view object without changing its content, so identity
+  // and the cache key stay content-based.
+  const identity = useMemo(() => JSON.stringify(view), [view]);
   // A different diff starts at the first page again; polling rebuilds the view
   // object without changing its content, so it keeps what the reader expanded.
   const [expanded, setExpanded] = useState({ identity, limit: MAX_DIFF_LINES });
   if (expanded.identity !== identity) setExpanded({ identity, limit: MAX_DIFF_LINES });
   const limit = expanded.identity === identity ? expanded.limit : MAX_DIFF_LINES;
-  // Keying the cache on the inputs of prepareDiff skips re-parsing and re-highlighting.
-  // Comparing one memoized tuple keeps the same hit condition as comparing a joined key.
+  // Keying the cache on the inputs of prepareDiff skips re-highlighting.
   const cache = useRef<{ key: readonly [boolean, string, number]; prepared: PreparedDiff } | null>(
     null,
   );
@@ -131,9 +175,7 @@ export default function DiffViewer({ view }: { view: DiffView }) {
   );
   const noTextFiles = truncated
     ? []
-    : view.files.filter(
-        (file) => !specialFiles.includes(file) && !groups.some((group) => group.path === file.path),
-      );
+    : view.files.filter((file) => !specialFiles.includes(file) && file.hunks.length === 0);
   return (
     <div className="diff-view">
       {(truncated || (!highlighting && groups.length > 0)) && (
@@ -165,83 +207,75 @@ export default function DiffViewer({ view }: { view: DiffView }) {
           ))}
         </ul>
       )}
-      {groups.map((group) => {
-        const file = view.files.find(
-          (file) => file.path === group.path || file.oldPath === group.path,
-        );
-        return (
-          <section key={group.path} aria-label={group.path}>
-            {(groups.length > 1 || (file?.oldPath && file.oldPath !== file.path)) && (
-              <h3 className="diff-file-heading">
-                {file?.oldPath && file.oldPath !== file.path
-                  ? `${file.oldPath} → ${file.path}`
-                  : group.path}
-              </h3>
-            )}
-            {group.rows.length > 0 ? (
-              <table
-                className="diff-table"
-                aria-label={`${group.path} diff`}
-                style={{ "--line-width": `calc(${group.digits}ch + 16px)` } as CSSProperties}
-              >
-                <thead className="visually-hidden">
-                  <tr>
-                    <th scope="col">Old line</th>
-                    <th scope="col">New line</th>
-                    <th scope="col">Change</th>
-                    <th scope="col">Code</th>
+      {groups.map((group) => (
+        <section key={group.path} aria-label={group.path}>
+          {(groups.length > 1 || (group.oldPath && group.oldPath !== group.path)) && (
+            <h3 className="diff-file-heading">
+              {group.oldPath && group.oldPath !== group.path
+                ? `${group.oldPath} → ${group.path}`
+                : group.path}
+            </h3>
+          )}
+          <table
+            className="diff-table"
+            aria-label={`${group.path} diff`}
+            style={{ "--line-width": `calc(${group.digits}ch + 16px)` } as CSSProperties}
+          >
+            <thead className="visually-hidden">
+              <tr>
+                <th scope="col">Old line</th>
+                <th scope="col">New line</th>
+                <th scope="col">Change</th>
+                <th scope="col">Code</th>
+              </tr>
+            </thead>
+            <tbody>
+              {group.rows.map((row, index) => {
+                if (row.kind === "gap") {
+                  return (
+                    <tr key={index} className="diff-gap" aria-label="Unchanged lines omitted">
+                      <td colSpan={3} title="Unchanged lines omitted">
+                        …
+                      </td>
+                      <td />
+                    </tr>
+                  );
+                }
+                if (row.kind === "nonewline") {
+                  return (
+                    <tr key={index} className="diff-note">
+                      <td colSpan={3} />
+                      <td>No newline at end of file</td>
+                    </tr>
+                  );
+                }
+                const kind =
+                  row.kind === "added" ? "added" : row.kind === "deleted" ? "deleted" : "context";
+                const label =
+                  kind === "context"
+                    ? `Line ${row.oldLine} → ${row.newLine}`
+                    : `${kind === "added" ? "Added" : "Deleted"} line ${row.newLine ?? row.oldLine}`;
+                return (
+                  <tr key={index} aria-label={label}>
+                    <td className={`diff-old diff-gutter ${kind}`} title="Old line">
+                      {row.oldLine}
+                    </td>
+                    <td className={`diff-new diff-gutter ${kind}`} title="New line">
+                      {row.newLine}
+                    </td>
+                    <td className={`diff-sign diff-gutter ${kind}`} aria-hidden="true">
+                      {kind === "added" ? "+" : kind === "deleted" ? "−" : ""}
+                    </td>
+                    <td className="diff-code">
+                      <code dangerouslySetInnerHTML={{ __html: row.html ?? "" }} />
+                    </td>
                   </tr>
-                </thead>
-                <tbody>
-                  {group.rows.map((row, index) => {
-                    if (row.html === null) {
-                      if (row.text.startsWith("@@ "))
-                        return index === 0 ? null : (
-                          <tr key={index} className="diff-gap" aria-label="Unchanged lines omitted">
-                            <td colSpan={3} title="Unchanged lines omitted">
-                              …
-                            </td>
-                            <td />
-                          </tr>
-                        );
-                      return (
-                        <tr key={index} className="diff-note">
-                          <td colSpan={3} />
-                          <td>No newline at end of file</td>
-                        </tr>
-                      );
-                    }
-                    const kind =
-                      row.oldLine === null ? "added" : row.newLine === null ? "deleted" : "context";
-                    const label =
-                      kind === "context"
-                        ? `Line ${row.oldLine} → ${row.newLine}`
-                        : `${kind === "added" ? "Added" : "Deleted"} line ${row.newLine ?? row.oldLine}`;
-                    return (
-                      <tr key={index} aria-label={label}>
-                        <td className={`diff-old diff-gutter ${kind}`} title="Old line">
-                          {row.oldLine}
-                        </td>
-                        <td className={`diff-new diff-gutter ${kind}`} title="New line">
-                          {row.newLine}
-                        </td>
-                        <td className={`diff-sign diff-gutter ${kind}`} aria-hidden="true">
-                          {kind === "added" ? "+" : kind === "deleted" ? "−" : ""}
-                        </td>
-                        <td className="diff-code">
-                          <code dangerouslySetInnerHTML={{ __html: row.html }} />
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            ) : (
-              <p className="diff-message">No text changes.</p>
-            )}
-          </section>
-        );
-      })}
+                );
+              })}
+            </tbody>
+          </table>
+        </section>
+      ))}
       {noTextFiles.map((file) => (
         <p key={file.path} className="diff-message">
           {file.oldPath && file.oldPath !== file.path
@@ -259,7 +293,7 @@ export default function DiffViewer({ view }: { view: DiffView }) {
           Show {formatCount(MAX_DIFF_LINES)} more lines
         </button>
       )}
-      {!view.patch && view.files.length === 0 && <p className="diff-message">No diff.</p>}
+      {view.files.length === 0 && <p className="diff-message">No diff.</p>}
     </div>
   );
 }

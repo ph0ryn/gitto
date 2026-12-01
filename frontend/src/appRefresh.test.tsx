@@ -4,6 +4,8 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 import App from "./app";
 import {
+  diffFile,
+  hunk,
   installFetch,
   registerCleanup,
   commits,
@@ -132,18 +134,15 @@ describe("App refresh", () => {
   it("automatically refreshes the selected working diff without clearing its selection", async () => {
     const options = {
       diffData: {
-        patch:
-          "diff --git a/main.ts b/main.ts\n--- a/main.ts\n+++ b/main.ts\n@@ -1 +1 @@\n-old\n+before\n",
         files: [
-          {
-            path: "main.ts",
-            oldPath: null,
-            status: "modified",
-            additions: 1,
-            deletions: 1,
-            binary: false,
-            tooLarge: false,
-          },
+          diffFile("main.ts", {
+            hunks: [
+              hunk(1, 1, [
+                ["deleted", "old"],
+                ["added", "before"],
+              ]),
+            ],
+          }),
         ],
         truncated: false,
       },
@@ -156,7 +155,7 @@ describe("App refresh", () => {
     await act(async () => {
       fireEvent.click(change);
     });
-    options.diffData.patch = options.diffData.patch.replace("+before", "+after");
+    options.diffData.files[0].hunks[0].lines[1].text = "after";
     await refreshOnFocus();
     await waitFor(() =>
       expect(screen.getByRole("table", { name: "main.ts diff" })).toHaveTextContent("after"),

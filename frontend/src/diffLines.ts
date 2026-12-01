@@ -1,9 +1,14 @@
-export type DiffLine = {
+import type { DiffHunk, DiffLineKind, DiffView } from "./types";
+
+export type DiffRowKind = DiffLineKind | "gap";
+
+/** One displayed diff row; line numbers derive from the hunk's starts. */
+export type DiffRow = {
+  kind: DiffRowKind;
   text: string;
   oldLine: number | null;
   newLine: number | null;
   anchor: number;
-  file: boolean;
 };
 
 export type LineChange = {
@@ -13,103 +18,35 @@ export type LineChange = {
   boundary?: boolean;
 };
 
-// Git writes a header path raw unless it contains a quote, a backslash, a
-// control character, or a non-ASCII byte; such a path is C-quoted with octal
-// escapes for bytes outside the printable ASCII range.
-const C_ESCAPES: Record<string, number> = {
-  a: 0x07,
-  b: 0x08,
-  f: 0x0c,
-  n: 0x0a,
-  r: 0x0d,
-  t: 0x09,
-  v: 0x0b,
-  '"': 0x22,
-  "\\": 0x5c,
-};
-
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
-
-/** Returns the path as written when it is not a well-formed C-quoted string. */
-function unquotePath(value: string) {
-  if (!value.startsWith('"')) return value;
-  const bytes: number[] = [];
-  for (let index = 1; index < value.length; index++) {
-    const char = value[index];
-    if (char === '"') return textDecoder.decode(new Uint8Array(bytes));
-    if (char !== "\\") {
-      bytes.push(...textEncoder.encode(char));
-      continue;
-    }
-    const octal = /^[0-7]{1,3}/.exec(value.slice(index + 1));
-    const escape = C_ESCAPES[value[index + 1]];
-    if (octal) {
-      bytes.push(Number.parseInt(octal[0], 8));
-      index += octal[0].length;
-    } else if (escape !== undefined) {
-      bytes.push(escape);
-      index += 1;
-    } else return value;
-  }
-  return value;
-}
-
 /**
- * `---`/`+++` paths drop the `a/` or `b/` prefix and keep `/dev/null`. Git ends a
- * header path that contains a space with a TAB (to delimit a timestamp that some
- * tools append), whether the path is written raw or C-quoted, so drop it first.
+ * Rows of one hunk with both line numbers. Git reports the line before the gap
+ * when a range is empty, so a deletion-only hunk starts one line later on the
+ * new side; that position anchors its deletion mark.
  */
-function headerPath(text: string, prefix: string) {
-  const path = unquotePath(text.slice(4).replace(/\r$/, "").replace(/\t$/, ""));
-  if (path === "/dev/null" || !path.startsWith(prefix)) return path;
-  return path.slice(prefix.length);
-}
-
-export function parseDiff(content: string): DiffLine[] {
-  const lines = content.split("\n");
-  if (lines.at(-1) === "") lines.pop();
-  let oldLine: number | null = null;
-  let newLine: number | null = null;
-  let oldPath = "";
-  return lines.flatMap((text) => {
-    if (text.startsWith("diff --git ")) {
-      oldLine = null;
-      newLine = null;
-      return [];
+export function hunkRows(hunk: DiffHunk): DiffRow[] {
+  let oldLine = hunk.oldStart;
+  let newLine = hunk.newStart + (hunk.newLines === 0 ? 1 : 0);
+  return hunk.lines.map((line) => {
+    const row: DiffRow = {
+      kind: line.kind,
+      text: line.text,
+      oldLine: null,
+      newLine: null,
+      anchor: newLine,
+    };
+    if (line.kind === "context") {
+      row.oldLine = oldLine++;
+      row.newLine = newLine++;
+    } else if (line.kind === "deleted") {
+      row.oldLine = oldLine++;
+    } else if (line.kind === "added") {
+      row.newLine = newLine++;
     }
-    const row: DiffLine = { text, oldLine: null, newLine: null, anchor: 0, file: false };
-    if (oldLine === null && newLine === null) {
-      if (text.startsWith("index ")) return [];
-      if (text.startsWith("--- ")) {
-        oldPath = headerPath(text, "a/");
-        return [];
-      }
-      if (text.startsWith("+++ ")) {
-        const path = headerPath(text, "b/");
-        row.text = path === "/dev/null" ? oldPath : path;
-        row.file = true;
-        return [row];
-      }
-    }
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(text);
-    if (hunk) {
-      oldLine = Number(hunk[1]);
-      newLine = Number(hunk[2]) + (hunk[3] === "0" ? 1 : 0);
-    } else if (oldLine !== null && newLine !== null) {
-      row.anchor = newLine;
-      if (text.startsWith("-")) row.oldLine = oldLine++;
-      else if (text.startsWith("+")) row.newLine = newLine++;
-      else if (text.startsWith(" ")) {
-        row.oldLine = oldLine++;
-        row.newLine = newLine++;
-      }
-    }
-    return [row];
+    return row;
   });
 }
 
-export function lineChanges(patch: string, lineCount: number): LineChange[] {
+export function lineChanges(view: DiffView, lineCount: number): LineChange[] {
   const changes: LineChange[] = [];
   let deleted = 0;
   let anchor = 0;
@@ -140,14 +77,22 @@ export function lineChanges(patch: string, lineCount: number): LineChange[] {
     deleted = 0;
     added = [];
   }
-  for (const row of parseDiff(patch)) {
-    if (row.oldLine !== null && row.newLine === null) {
-      if (deleted === 0) anchor = row.anchor;
-      deleted++;
-    } else if (row.newLine !== null && row.oldLine === null) {
-      added.push(row.newLine);
-    } else if (!row.text.startsWith("\\ No newline at end of file")) {
+  for (const file of view.files) {
+    for (const hunk of file.hunks) {
+      // A hunk boundary ends a run of marks, so a later hunk cannot extend a
+      // marker with a line number from another part of the file.
       flush();
+      for (const row of hunkRows(hunk)) {
+        if (row.kind === "deleted") {
+          if (deleted === 0) anchor = row.anchor;
+          deleted++;
+        } else if (row.kind === "added") {
+          added.push(row.newLine!);
+        } else if (row.kind === "context") {
+          flush();
+        }
+        // The newline marker belongs to the preceding line and ends no run.
+      }
     }
   }
   flush();

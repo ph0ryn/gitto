@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vite-plus/test";
 
 import App from "./app";
-import { installFetch, registerCleanup, status } from "./appTestSetup";
+import { diffFile, hunk, installFetch, registerCleanup, status } from "./appTestSetup";
 import { MAX_HIGHLIGHT_BYTES } from "./syntaxHighlight";
 
 import type {} from "./fileTree";
@@ -15,18 +15,15 @@ describe("App viewer", () => {
   it("shows a single-column diff with source syntax and separate change gutters", async () => {
     installFetch({
       diffData: {
-        patch:
-          'diff --git a/main.ts b/main.ts\nindex 123..456 100644\n--- a/main.ts\n+++ b/main.ts\n@@ -4 +4 @@\n-const value = "old";\n+const value = "new";\n',
         files: [
-          {
-            path: "main.ts",
-            oldPath: null,
-            status: "modified",
-            additions: 1,
-            deletions: 1,
-            binary: false,
-            tooLarge: false,
-          },
+          diffFile("main.ts", {
+            hunks: [
+              hunk(4, 4, [
+                ["deleted", 'const value = "old";'],
+                ["added", 'const value = "new";'],
+              ]),
+            ],
+          }),
         ],
         truncated: false,
       },
@@ -84,18 +81,13 @@ describe("App viewer", () => {
   it("marks omitted changes when the previous file exceeds the diff input limit", async () => {
     installFetch({
       diffData: {
-        patch: "",
         truncated: false,
         files: [
-          {
-            path: "README.md",
-            oldPath: null,
-            status: "modified",
+          diffFile("README.md", {
             additions: 1,
             deletions: 60000,
-            binary: false,
             tooLarge: true,
-          },
+          }),
         ],
       },
     });
@@ -109,18 +101,13 @@ describe("App viewer", () => {
   it("keeps oversized commit statistics while explaining the omitted diff body", async () => {
     installFetch({
       diffData: {
-        patch: "",
         truncated: false,
         files: [
-          {
-            path: "large.ts",
-            oldPath: null,
-            status: "modified",
+          diffFile("large.ts", {
             additions: 30000,
             deletions: 20000,
-            binary: false,
             tooLarge: true,
-          },
+          }),
         ],
       },
     });

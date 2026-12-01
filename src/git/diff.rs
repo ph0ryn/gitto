@@ -1,7 +1,5 @@
 use super::{Error, Git, command, file, types::*};
 use std::collections::{HashMap, HashSet};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// `git diff --raw -z --abbrev=40` record: modes, object ids, letter, and paths.
@@ -28,26 +26,59 @@ struct BufferDiff {
     additions: usize,
     deletions: usize,
     text: bool,
+    hunks: Vec<DiffHunk>,
+    truncated: bool,
 }
 
-/// Whether each side of a buffer diff exists in the repository.
-struct BufferSides {
-    old: bool,
-    new: bool,
-}
-
-/// How one patch line was appended to the result.
-enum PatchLine {
-    Appended,
-    Truncated,
-    NotText,
-}
-
-/// How the body of one `diff --git` section ended.
+/// How the body of one `diff` section ended.
+#[derive(Clone, Copy, PartialEq)]
 enum Section {
-    Appended,
+    Filled,
     Truncated,
     NotText,
+}
+
+/// Where the hunks of one entry come from.
+enum DiffBody {
+    /// Built in memory, without Git (untracked files and stats-only reads).
+    Synthetic(Vec<DiffHunk>),
+    /// Read from the streamed `git diff` output.
+    Stream,
+}
+
+/// Remaining bytes the diff text of one response may carry. Hunk headers and
+/// file metadata are small, so the budget bounds the line payload plus the
+/// patch prefix each line used to carry.
+struct DiffBudget(usize);
+
+impl DiffBudget {
+    fn new() -> Self {
+        Self(MAX_CONTENT)
+    }
+
+    fn unlimited() -> Self {
+        Self(usize::MAX)
+    }
+
+    /// Charge one line; `false` when the budget is spent.
+    fn take(&mut self, text: &str) -> bool {
+        let cost = text.len() + 1;
+        if cost > self.0 {
+            self.0 = 0;
+            return false;
+        }
+        self.0 -= cost;
+        true
+    }
+}
+
+/// Comparison and body options for listing conflicted paths.
+struct ConflictDiff<'a> {
+    head: &'a str,
+    path_filter: Option<&'a str>,
+    /// Compare the worktree against HEAD instead of the index's "ours" side.
+    compare_head: bool,
+    stats_only: bool,
 }
 
 /// One unmerged path, with the "ours" blob for unstaged comparisons.
@@ -66,9 +97,7 @@ struct DiffEntry {
     deletions: usize,
     binary: bool,
     too_large: bool,
-    /// `Some` for synthesized entries (untracked files); `None` for entries
-    /// whose patch text comes from the streamed `git diff` output.
-    patch: Option<String>,
+    body: DiffBody,
 }
 
 impl DiffEntry {
@@ -234,12 +263,14 @@ impl Git {
             .tracked_entries(&opts, &positional, &HashSet::new())
             .await?;
         let patch_args = patch_args(&opts, &positional);
+        let mut budget = DiffBudget::new();
         self.build_result(
             patch_args,
             tracked,
             Vec::new(),
             query.stats_only,
             HashSet::new(),
+            &mut budget,
         )
         .await
     }
@@ -273,6 +304,7 @@ impl Git {
         };
 
         let skippable = conflict_paths.clone();
+        let mut budget = DiffBudget::new();
         let mut result = self
             .build_result(
                 if tracked.is_empty() {
@@ -284,16 +316,20 @@ impl Git {
                 synthesized,
                 query.stats_only,
                 skippable,
+                &mut budget,
             )
             .await?;
         if !result.truncated && matches!(source, DiffSource::Unstaged | DiffSource::Worktree) {
             self.append_conflicts(
                 &conflicts,
-                &head,
-                query.path.as_deref(),
-                source == DiffSource::Worktree,
-                query.stats_only,
+                ConflictDiff {
+                    head: &head,
+                    path_filter: query.path.as_deref(),
+                    compare_head: source == DiffSource::Worktree,
+                    stats_only: query.stats_only,
+                },
                 &mut result,
+                &mut budget,
             )
             .await?;
         }
@@ -323,13 +359,27 @@ impl Git {
     pub(crate) async fn conflict_changes(&self, head: &str) -> Result<Vec<Change>, Error> {
         let conflicts = self.conflict_entries().await?;
         let mut result = DiffResult {
-            patch: String::new(),
             files: Vec::new(),
             truncated: false,
         };
-        self.append_conflicts(&conflicts, head, None, false, true, &mut result)
-            .await?;
-        Ok(result.files.into_iter().map(Change::new).collect())
+        let mut budget = DiffBudget::unlimited();
+        self.append_conflicts(
+            &conflicts,
+            ConflictDiff {
+                head,
+                path_filter: None,
+                compare_head: false,
+                stats_only: true,
+            },
+            &mut result,
+            &mut budget,
+        )
+        .await?;
+        Ok(result
+            .files
+            .into_iter()
+            .map(|file| Change::new(file.file))
+            .collect())
     }
 
     /// `git diff --raw` and `--numstat` for one diff, zipped positionally, with
@@ -405,7 +455,7 @@ impl Git {
                     deletions: stat.deleted.unwrap_or(0),
                     binary: stat.added.is_none(),
                     too_large: false,
-                    patch: None,
+                    body: DiffBody::Stream,
                 },
                 old_oid: record.old_oid,
                 new_oid: record.new_oid,
@@ -475,12 +525,12 @@ impl Git {
         }
     }
 
-    /// Untracked worktree files as synthesized additions, with new-file patches
-    /// only when `build_patch` is set. Statistics are computed either way.
+    /// Untracked worktree files as synthesized additions, with structured hunks
+    /// only when `build_hunks` is set. Statistics are computed either way.
     async fn synthesized_untracked(
         &self,
         path_filter: Option<&str>,
-        build_patch: bool,
+        build_hunks: bool,
     ) -> Result<Vec<DiffEntry>, Error> {
         let output = self
             .output(&["ls-files", "-z", "--others", "--exclude-standard"])
@@ -511,34 +561,24 @@ impl Git {
             let Ok(metadata) = tokio::fs::symlink_metadata(&full).await else {
                 continue;
             };
-            let (mode, target): (u32, Option<Vec<u8>>) = if metadata.file_type().is_symlink() {
+            // A symlink's content is its target path, as Git stores it.
+            let (bytes, size): (Vec<u8>, u64) = if metadata.file_type().is_symlink() {
                 let target = tokio::fs::read_link(&full).await?;
-                let target = super::path_text(&target)?.as_bytes().to_vec();
-                (0o120000, Some(target))
+                let bytes = super::path_text(&target)?.as_bytes().to_vec();
+                let size = bytes.len() as u64;
+                (bytes, size)
             } else if !metadata.is_file() {
                 continue;
             } else {
-                #[cfg(unix)]
-                let executable = metadata.permissions().mode() & 0o111 != 0;
-                #[cfg(not(unix))]
-                let executable = false;
-                (if executable { 0o100755 } else { 0o100644 }, None)
+                let mut bytes = Vec::new();
+                tokio::fs::File::open(&full)
+                    .await?
+                    .take(MAX_CONTENT as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .await?;
+                (bytes, metadata.len())
             };
-            let size = target
-                .as_ref()
-                .map_or(metadata.len(), |bytes| bytes.len() as u64);
-            let mut bytes = Vec::new();
-            match &target {
-                Some(target) => bytes = target.clone(),
-                None => {
-                    tokio::fs::File::open(&full)
-                        .await?
-                        .take(MAX_CONTENT as u64 + 1)
-                        .read_to_end(&mut bytes)
-                        .await?;
-                }
-            }
-            entries.push(untracked_entry(path, mode, &bytes, size, build_patch));
+            entries.push(untracked_entry(path, &bytes, size, build_hunks));
         }
         Ok(entries)
     }
@@ -564,8 +604,8 @@ impl Git {
             .collect())
     }
 
-    /// Stream `git diff -p` and assemble files and patch text in path order,
-    /// enforcing the global patch size limit before buffering content.
+    /// Stream `git diff -p` and read each file's hunks in path order, enforcing
+    /// the global diff text limit before buffering line payloads.
     async fn build_result(
         &self,
         patch_args: Vec<String>,
@@ -573,15 +613,18 @@ impl Git {
         synthesized: Vec<DiffEntry>,
         stats_only: bool,
         skippable: HashSet<String>,
+        budget: &mut DiffBudget,
     ) -> Result<DiffResult, Error> {
         let merged = merge_entries(tracked, synthesized);
         let mut result = DiffResult {
-            patch: String::new(),
             files: Vec::new(),
             truncated: false,
         };
         if stats_only {
-            result.files = merged.iter().map(DiffEntry::file).collect();
+            result.files = merged
+                .into_iter()
+                .map(|entry| FileDiff::new(entry.file()))
+                .collect();
             return Ok(result);
         }
         let mut stream = if patch_args.is_empty() {
@@ -589,69 +632,50 @@ impl Git {
         } else {
             Some(self.stream(&strs(&patch_args)).await?)
         };
-        let mut truncated = false;
-        for entry in &merged {
-            if truncated {
+        for entry in merged {
+            if result.truncated {
                 break;
             }
-            result.files.push(entry.file());
-            match &entry.patch {
-                Some(text) => {
-                    for line in text.split_inclusive('\n') {
-                        if !append_patch_text(&mut result, line) {
-                            truncated = true;
-                            break;
-                        }
-                    }
+            let mut file = FileDiff::new(entry.file());
+            match entry.body {
+                DiffBody::Synthetic(hunks) => {
+                    let (hunks, exceeded) = charge_hunks(hunks, budget);
+                    file.hunks = hunks;
+                    result.truncated = exceeded;
                 }
-                None => {
-                    // stats_only never reads patch sections.
+                DiffBody::Stream => {
                     let Some(stream) = stream.as_mut() else {
-                        continue;
+                        return Err(Error::Unsupported("Git diff output is inconsistent".into()));
                     };
-                    let Some((header, old_path, new_path)) =
-                        next_git_section(stream, &skippable).await?
+                    let Some((old_path, new_path)) = next_git_section(stream, &skippable).await?
                     else {
                         return Err(Error::Unsupported("Git diff output is inconsistent".into()));
                     };
-                    let expected_old = entry.old_path.as_deref().unwrap_or(&entry.path);
-                    if new_path != entry.path || old_path != expected_old {
+                    let expected_old = file.file.old_path.as_deref().unwrap_or(&file.file.path);
+                    if new_path != file.file.path || old_path != expected_old {
                         return Err(Error::Unsupported("Git diff output is inconsistent".into()));
                     }
-                    if entry.too_large {
+                    if file.file.too_large {
                         discard_section(stream).await?;
-                        continue;
-                    }
-                    let start = result.patch.len();
-                    let header = std::str::from_utf8(&header)
-                        .map_err(|_| Error::Unsupported("Git diff output is malformed".into()))?;
-                    if !append_patch_text(&mut result, header) {
-                        truncated = true;
-                        break;
-                    }
-                    match append_section(stream, &mut result, start).await? {
-                        Section::Appended => {}
-                        Section::Truncated => {
-                            truncated = true;
-                            break;
-                        }
-                        Section::NotText => {
-                            // Non-UTF-8 text is a file Git calls text but the
-                            // JSON API cannot carry; show it as binary instead
-                            // of failing the whole diff.
-                            discard_section(stream).await?;
-                            if let Some(file) = result.files.last_mut() {
-                                file.binary = true;
+                    } else {
+                        match read_section(stream, &mut file, budget).await? {
+                            Section::Filled => {}
+                            Section::Truncated => result.truncated = true,
+                            Section::NotText => {
+                                // Keep the file, but Git text the JSON API cannot
+                                // carry is reported as a binary diff.
+                                file.file.binary = true;
                             }
                         }
                     }
                 }
             }
-            if result.truncated {
-                truncated = true;
-            }
+            result.files.push(file);
         }
-        if let Some(stream) = stream.filter(|_| !truncated) {
+        if let Some(mut stream) = stream.filter(|_| !result.truncated) {
+            // Skipped sections after the last listed file still have to be read
+            // so Git is not blocked on a full stdout pipe.
+            while stream.next_line(MAX_CONTENT).await?.is_some() {}
             stream.wait_ok(&[0]).await?;
         }
         // A dropped stream cancels the running git process.
@@ -663,19 +687,23 @@ impl Git {
     async fn append_conflicts(
         &self,
         conflicts: &[ConflictEntry],
-        head: &str,
-        path_filter: Option<&str>,
-        compare_head: bool,
-        stats_only: bool,
+        options: ConflictDiff<'_>,
         result: &mut DiffResult,
+        budget: &mut DiffBudget,
     ) -> Result<(), Error> {
+        let ConflictDiff {
+            head,
+            path_filter,
+            compare_head,
+            stats_only,
+        } = options;
         for conflict in conflicts {
             if path_filter.is_some_and(|filter| filter != conflict.path) {
                 continue;
             }
             let path = conflict.path.clone();
             if conflict.submodule {
-                result.files.push(DiffFile {
+                result.files.push(FileDiff::new(DiffFile {
                     path,
                     old_path: None,
                     status: "submodule-conflicted",
@@ -683,10 +711,10 @@ impl Git {
                     deletions: 0,
                     binary: true,
                     too_large: false,
-                });
+                }));
                 continue;
             }
-            let mut entry = DiffFile {
+            let mut file = FileDiff::new(DiffFile {
                 path: path.clone(),
                 old_path: None,
                 status: "conflicted",
@@ -694,11 +722,11 @@ impl Git {
                 deletions: 0,
                 binary: false,
                 too_large: false,
-            };
+            });
             // `cat-file --batch` reads one request per line, so a newline in the
-            // path would desync it; the conflict is listed without a patch.
+            // path would desync it; the conflict is listed without a diff body.
             if path.contains('\n') {
-                result.files.push(entry);
+                result.files.push(file);
                 continue;
             }
             let old = if compare_head {
@@ -710,7 +738,6 @@ impl Git {
                     None => None,
                 }
             };
-            let old_exists = old.is_some();
             let new = match self.worktree_file(&path).await {
                 Ok(new) => Some(new),
                 Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -721,17 +748,17 @@ impl Git {
                 .is_some_and(|(size, _)| *size > MAX_CONTENT as u64)
                 || new.as_ref().is_some_and(|new| new.kind == "tooLarge")
             {
-                entry.too_large = true;
-                result.files.push(entry);
+                file.file.too_large = true;
+                result.files.push(file);
                 continue;
             }
             let old_binary = old
                 .as_ref()
                 .and_then(|(_, content)| content.as_deref())
                 .is_some_and(file::binary_content);
-            entry.binary = new.as_ref().is_some_and(|new| new.kind != "text") || old_binary;
-            if entry.binary {
-                result.files.push(entry);
+            file.file.binary = new.as_ref().is_some_and(|new| new.kind != "text") || old_binary;
+            if file.file.binary {
+                result.files.push(file);
                 continue;
             }
             let old_bytes = old.and_then(|(_, content)| content).unwrap_or_default();
@@ -746,18 +773,17 @@ impl Git {
                     &path,
                     &old_bytes,
                     &new_bytes,
-                    BufferSides {
-                        old: old_exists,
-                        new: new.is_some(),
-                    },
+                    new.is_some(),
                     !stats_only,
-                    result,
+                    budget,
                 )
                 .await?;
-            entry.additions = diff.additions;
-            entry.deletions = diff.deletions;
-            entry.binary = !diff.text;
-            result.files.push(entry);
+            file.file.additions = diff.additions;
+            file.file.deletions = diff.deletions;
+            file.file.binary = !diff.text;
+            file.hunks = diff.hunks;
+            result.truncated = diff.truncated;
+            result.files.push(file);
             if result.truncated {
                 break;
             }
@@ -765,22 +791,22 @@ impl Git {
         Ok(())
     }
 
-    /// Unified diff of two in-memory sides through temporary files; returns the
-    /// line statistics and appends the patch when `append` is set.
+    /// Unified diff of two in-memory sides through temporary files. Hunks are
+    /// only built when `build_hunks` is set; statistics are always returned.
     async fn buffer_diff(
         &self,
         path: &str,
         old_bytes: &[u8],
         new_bytes: &[u8],
-        sides: BufferSides,
-        append: bool,
-        result: &mut DiffResult,
+        new_exists: bool,
+        build_hunks: bool,
+        budget: &mut DiffBudget,
     ) -> Result<BufferDiff, Error> {
         let old = write_temp_file(old_bytes).await?;
         let old_path = old.0.to_string_lossy().into_owned();
-        // Use the real worktree file when possible so the patch shows the
-        // actual path; otherwise diff a temporary copy.
-        let real_new = sides.new
+        // Use the real worktree file when possible so Git reads the actual
+        // working copy; otherwise diff a temporary copy of the loaded bytes.
+        let real_new = new_exists
             && tokio::fs::symlink_metadata(self.root().join(path))
                 .await
                 .map(|metadata| metadata.is_file())
@@ -798,74 +824,68 @@ impl Git {
             "--no-textconv",
             "--no-indent-heuristic",
             "--no-color",
-            // `diff.mnemonicPrefix` must not change the header sides.
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
             // Both sides are paths, so a leading `-` must not read as an option.
             "--",
             old_path.as_str(),
             new_path.as_str(),
         ];
-        // The patch compares copies, so its headers name the real paths; the
-        // temporary directory and its random names must not reach the API.
-        let headers = BufferHeaders::new(path, sides.old, sides.new);
         let mut stream = self.stream(&args).await?;
-        let start = result.patch.len();
-        let mut text = true;
-        let mut in_hunk = false;
-        let mut additions = 0;
-        let mut deletions = 0;
-        while let Some(line) = stream.next_line(MAX_CONTENT).await? {
-            let command::Line::Content(line) = line else {
-                result.truncated = true;
-                break;
-            };
-            if line.starts_with(b"@@") {
-                in_hunk = true;
-            }
-            if let Some((added, deleted)) = parse_hunk_header(&line) {
-                additions += added;
-                deletions += deleted;
-            }
-            if !text {
-                continue;
-            }
-            if !append {
-                // Statistics only need the encoding, the same check the
-                // appended patch applies line by line.
-                if std::str::from_utf8(&line).is_err() {
-                    text = false;
-                }
-                continue;
-            }
-            let line = if in_hunk {
-                line
-            } else {
-                match headers.replacement(&line) {
-                    Some(header) => header.as_bytes().to_vec(),
-                    None => line,
-                }
-            };
-            match append_patch_line(result, &line) {
-                PatchLine::Appended => {}
-                PatchLine::Truncated => {
-                    result.truncated = true;
+        // `--no-index` prints its own `diff --git` header before the hunks.
+        let mut truncated = false;
+        loop {
+            match stream.next_line(MAX_CONTENT).await? {
+                Some(command::Line::Content(line)) if is_boundary(&line) => continue,
+                Some(command::Line::Content(line)) => {
+                    stream.push_back(line);
                     break;
                 }
-                PatchLine::NotText => {
-                    result.patch.truncate(start);
-                    text = false;
+                Some(command::Line::Overlong) => {
+                    truncated = true;
+                    break;
                 }
+                None => break,
             }
         }
-        if !result.truncated {
+        // Statistics only need the hunk headers, so they must not spend the
+        // response budget.
+        let mut unlimited;
+        let budget = if build_hunks {
+            budget
+        } else {
+            unlimited = DiffBudget::unlimited();
+            &mut unlimited
+        };
+        let mut file = FileDiff::new(DiffFile {
+            path: path.to_owned(),
+            old_path: None,
+            status: "conflicted",
+            additions: 0,
+            deletions: 0,
+            binary: false,
+            too_large: false,
+        });
+        let section = if truncated {
+            Section::Truncated
+        } else {
+            read_section(&mut stream, &mut file, budget).await?
+        };
+        let additions = file.hunks.iter().map(|hunk| hunk.new_lines).sum();
+        let deletions = file.hunks.iter().map(|hunk| hunk.old_lines).sum();
+        if !truncated && section != Section::Truncated {
             // `diff --no-index` reports differences with exit status 1.
             stream.wait_ok(&[0, 1]).await?;
         }
+        let text = section != Section::NotText;
         Ok(BufferDiff {
             additions,
             deletions,
             text,
+            hunks: if build_hunks && text {
+                file.hunks
+            } else {
+                Vec::new()
+            },
+            truncated,
         })
     }
 }
@@ -1016,7 +1036,7 @@ fn count(field: &[u8]) -> Result<Option<usize>, Error> {
 async fn next_git_section(
     stream: &mut command::LineStream,
     skippable: &HashSet<String>,
-) -> Result<Option<(Vec<u8>, String, String)>, Error> {
+) -> Result<Option<(String, String)>, Error> {
     loop {
         let Some(line) = stream.next_line(MAX_CONTENT).await? else {
             return Ok(None);
@@ -1040,7 +1060,7 @@ async fn next_git_section(
             discard_section(stream).await?;
             continue;
         }
-        return Ok(Some((line, old_path, new_path)));
+        return Ok(Some((old_path, new_path)));
     }
 }
 
@@ -1154,15 +1174,9 @@ fn display_path(path: &[u8]) -> String {
 }
 
 /// Classify one untracked file as a synthesized addition. Statistics always
-/// come from the same reading of `bytes`; the patch text (and its blob hash)
-/// is only built when `build_patch` is set.
-fn untracked_entry(
-    path: String,
-    mode: u32,
-    bytes: &[u8],
-    size: u64,
-    build_patch: bool,
-) -> DiffEntry {
+/// come from the same reading of `bytes`; hunks are only built when
+/// `build_hunks` is set.
+fn untracked_entry(path: String, bytes: &[u8], size: u64, build_hunks: bool) -> DiffEntry {
     let binary = file::binary_content(bytes);
     let too_large = !binary && size > MAX_CONTENT as u64;
     let text = if !binary && size <= MAX_CONTENT as u64 {
@@ -1177,15 +1191,11 @@ fn untracked_entry(
     let additions = text
         .as_ref()
         .map_or(0, |text| text.split_inclusive('\n').count());
-    let patch = build_patch.then(|| {
-        if too_large {
-            String::new()
-        } else if binary {
-            binary_untracked_patch(&path, mode, bytes, size)
-        } else {
-            text_untracked_patch(&path, mode, bytes, text.unwrap_or_default())
-        }
-    });
+    let hunks = if build_hunks && !binary && !too_large {
+        untracked_hunks(text.unwrap_or_default())
+    } else {
+        Vec::new()
+    };
     DiffEntry {
         path,
         old_path: None,
@@ -1194,302 +1204,212 @@ fn untracked_entry(
         deletions: 0,
         binary,
         too_large,
-        patch,
+        body: DiffBody::Synthetic(hunks),
     }
 }
 
-/// Unified diff body of a new file, in the form `git diff` prints for an
-/// addition. An empty file has no hunks, so it carries no `---`/`+++` lines.
-fn text_untracked_patch(path: &str, mode: u32, bytes: &[u8], text: &str) -> String {
-    let mut patch = format!(
-        "diff --git {} {}\nnew file mode {mode:06o}\nindex 0000000..{}\n",
-        prefixed_path("a/", path),
-        prefixed_path("b/", path),
-        blob_hash(bytes)
-    );
+/// Hunks of a new text file: one hunk adding every line from 1, which is what
+/// Git prints for the file. An empty file has no hunks.
+fn untracked_hunks(text: &str) -> Vec<DiffHunk> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     if lines.is_empty() {
-        return patch;
+        return Vec::new();
     }
-    patch.push_str("--- /dev/null\n");
-    patch.push_str(&format!("+++ {}\n", prefixed_path("b/", path)));
-    let count = lines.len();
-    patch.push_str(&format!(
-        "@@ -0,0 +1{} @@\n",
-        if count == 1 {
-            String::new()
-        } else {
-            format!(",{count}")
-        }
-    ));
+    let mut hunk = DiffHunk {
+        old_start: 0,
+        old_lines: 0,
+        new_start: 1,
+        new_lines: lines.len(),
+        lines: Vec::with_capacity(lines.len() + 1),
+    };
     for line in &lines {
-        patch.push('+');
-        patch.push_str(line);
+        hunk.lines.push(DiffLine {
+            kind: DiffLineKind::Added,
+            text: line.strip_suffix('\n').unwrap_or(line).to_owned(),
+        });
     }
-    if !lines[count - 1].ends_with('\n') {
-        patch.push_str("\n\\ No newline at end of file\n");
+    if !lines[lines.len() - 1].ends_with('\n') {
+        hunk.lines.push(DiffLine {
+            kind: DiffLineKind::NoNewline,
+            text: String::new(),
+        });
     }
-    patch
+    vec![hunk]
 }
 
-fn binary_untracked_patch(path: &str, mode: u32, bytes: &[u8], size: u64) -> String {
-    // Content beyond `MAX_CONTENT` was never read, so its blob hash would be
-    // wrong; Git's own patch leaves the index line out in that case.
-    let index = if size > MAX_CONTENT as u64 {
-        String::new()
-    } else {
-        format!("index 0000000..{}\n", blob_hash(bytes))
-    };
-    format!(
-        "diff --git {} {}\nnew file mode {mode:06o}\n{index}Binary files /dev/null and {} differ\n",
-        prefixed_path("a/", path),
-        prefixed_path("b/", path),
-        prefixed_path("b/", path)
-    )
-}
-
-/// One side of a patch header: the prefix and path are C-quoted together, the
-/// way `git diff` prints them with `core.quotePath=false`.
-fn prefixed_path(prefix: &str, path: &str) -> String {
-    quote_patch_path(&format!("{prefix}{path}"))
-}
-
-/// `--no-index` header lines rewritten to the real repository path.
-struct BufferHeaders {
-    git: String,
-    old: String,
-    new: String,
-    binary: String,
-}
-
-impl BufferHeaders {
-    fn new(path: &str, old_exists: bool, new_exists: bool) -> Self {
-        let old = prefixed_path("a/", path);
-        let new = prefixed_path("b/", path);
-        Self {
-            git: format!("diff --git {old} {new}\n"),
-            old: if old_exists {
-                format!("--- {old}\n")
-            } else {
-                "--- /dev/null\n".to_owned()
-            },
-            new: if new_exists {
-                format!("+++ {new}\n")
-            } else {
-                "+++ /dev/null\n".to_owned()
-            },
-            binary: format!(
-                "Binary files {} and {} differ\n",
-                if old_exists {
-                    old
-                } else {
-                    "/dev/null".to_owned()
-                },
-                if new_exists {
-                    new
-                } else {
-                    "/dev/null".to_owned()
+/// Charge synthesized hunks against the response budget, dropping the lines
+/// beyond it; returns whether anything was dropped.
+fn charge_hunks(hunks: Vec<DiffHunk>, budget: &mut DiffBudget) -> (Vec<DiffHunk>, bool) {
+    let mut kept = Vec::with_capacity(hunks.len());
+    for mut hunk in hunks {
+        let mut lines = Vec::with_capacity(hunk.lines.len());
+        for line in hunk.lines {
+            if !budget.take(&line.text) {
+                if !lines.is_empty() {
+                    hunk.lines = lines;
+                    kept.push(hunk);
                 }
-            ),
-        }
-    }
-
-    /// Replacement for one of the header lines, if this is one.
-    fn replacement(&self, line: &[u8]) -> Option<&str> {
-        if line.starts_with(b"diff --git ") {
-            Some(&self.git)
-        } else if line.starts_with(b"--- ") {
-            Some(&self.old)
-        } else if line.starts_with(b"+++ ") {
-            Some(&self.new)
-        } else if line.starts_with(b"Binary files ") {
-            Some(&self.binary)
-        } else {
-            None
-        }
-    }
-}
-
-/// C-quote a path for patch text when it contains bytes Git would escape;
-/// ordinary UTF-8 names stay as written.
-fn quote_patch_path(path: &str) -> String {
-    let needs_quotes = path.chars().any(|character| {
-        matches!(character, '"' | '\\') || (character as u32) < 0x20 || character == '\u{7f}'
-    });
-    if !needs_quotes {
-        return path.to_owned();
-    }
-    let mut quoted = String::with_capacity(path.len() + 2);
-    quoted.push('"');
-    for character in path.chars() {
-        match character {
-            '"' => quoted.push_str("\\\""),
-            '\\' => quoted.push_str("\\\\"),
-            '\u{7}' => quoted.push_str("\\a"),
-            '\u{8}' => quoted.push_str("\\b"),
-            '\u{c}' => quoted.push_str("\\f"),
-            '\n' => quoted.push_str("\\n"),
-            '\r' => quoted.push_str("\\r"),
-            '\t' => quoted.push_str("\\t"),
-            '\u{b}' => quoted.push_str("\\v"),
-            control if (control as u32) < 0x20 || control == '\u{7f}' => {
-                quoted.push_str(&format!("\\{:03o}", control as u32));
+                return (kept, true);
             }
-            other => quoted.push(other),
+            lines.push(line);
         }
+        hunk.lines = lines;
+        kept.push(hunk);
     }
-    quoted.push('"');
-    quoted
+    (kept, false)
 }
 
-/// Abbreviated Git blob hash of the file content.
-fn blob_hash(bytes: &[u8]) -> String {
-    let mut blob = format!("blob {}\0", bytes.len()).into_bytes();
-    blob.extend_from_slice(bytes);
-    let digest = sha1(&blob);
-    digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>()[..7]
-        .to_owned()
-}
-
-/// SHA-1 for blob hashes (no external dependency needed for this one use).
-fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut state = [
-        0x67452301u32,
-        0xefcdab89,
-        0x98badcfe,
-        0x10325476,
-        0xc3d2e1f0,
-    ];
-    let mut message = data.to_vec();
-    let bit_length = (data.len() as u64) * 8;
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
-    }
-    message.extend_from_slice(&bit_length.to_be_bytes());
-    for chunk in message.chunks(64) {
-        let mut words = [0u32; 80];
-        for (index, word) in chunk.chunks(4).enumerate() {
-            words[index] = u32::from_be_bytes(word.try_into().expect("4 bytes"));
-        }
-        for index in 16..80 {
-            words[index] =
-                (words[index - 3] ^ words[index - 8] ^ words[index - 14] ^ words[index - 16])
-                    .rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = state;
-        for (index, word) in words.iter().enumerate() {
-            let (f, k) = match index {
-                0..=19 => ((b & c) | (!b & d), 0x5a827999u32),
-                20..=39 => (b ^ c ^ d, 0x6ed9eba1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
-                _ => (b ^ c ^ d, 0xca62c1d6),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(*word);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-    }
-    let mut digest = [0u8; 20];
-    for (index, word) in state.iter().enumerate() {
-        digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    digest
-}
-
-/// Append one patch line, stopping at the global size limit.
-fn append_patch_line(result: &mut DiffResult, line: &[u8]) -> PatchLine {
-    let Ok(text) = std::str::from_utf8(line) else {
-        return PatchLine::NotText;
-    };
-    if append_patch_text(result, text) {
-        PatchLine::Appended
-    } else {
-        PatchLine::Truncated
-    }
-}
-
-/// Append already valid UTF-8 patch text; `false` at the global size limit.
-fn append_patch_text(result: &mut DiffResult, text: &str) -> bool {
-    if result.patch.len() + text.len() > MAX_CONTENT {
-        result.truncated = true;
-        return false;
-    }
-    result.patch.push_str(text);
-    true
-}
-
-/// Append the body of the current section; `NotText` rolls back what was added
-/// and leaves the stream inside the section for `discard_section`.
-async fn append_section(
+/// Read the hunks of the current `diff` section. `file` receives them as they
+/// are parsed, and the budget bounds the line payload the response carries.
+/// The stream is left at the next section boundary (pushed back) or at EOF.
+async fn read_section(
     stream: &mut command::LineStream,
-    result: &mut DiffResult,
-    start: usize,
+    file: &mut FileDiff,
+    budget: &mut DiffBudget,
 ) -> Result<Section, Error> {
+    let start_budget = budget.0;
+    let mut current: Option<DiffHunk> = None;
+    let mut text = true;
     loop {
         let Some(line) = stream.next_line(MAX_CONTENT).await? else {
-            return Ok(Section::Appended);
+            break;
         };
         let command::Line::Content(line) = line else {
-            // One line beyond the patch budget: the rest stays unread.
-            result.truncated = true;
+            // One line beyond the cap this response will carry.
+            close_hunk(&mut current, &mut file.hunks);
             return Ok(Section::Truncated);
         };
         if is_boundary(&line) {
             stream.push_back(line);
-            return Ok(Section::Appended);
+            break;
         }
-        match append_patch_line(result, &line) {
-            PatchLine::Appended => {}
-            PatchLine::Truncated => return Ok(Section::Truncated),
-            PatchLine::NotText => {
-                result.patch.truncate(start);
-                return Ok(Section::NotText);
+        if !text {
+            // Non-UTF-8 text: drain the rest of the section but keep nothing.
+            continue;
+        }
+        if line.starts_with(b"@@") {
+            // The function context Git appends can carry non-UTF-8 bytes, which
+            // the JSON API cannot represent; such a file becomes a binary diff.
+            let Some(header) = parse_hunk_header(&line) else {
+                if std::str::from_utf8(&line).is_ok() {
+                    return Err(Error::Unsupported("Git diff output is malformed".into()));
+                }
+                text = false;
+                current = None;
+                file.hunks.clear();
+                *budget = DiffBudget(start_budget);
+                continue;
+            };
+            close_hunk(&mut current, &mut file.hunks);
+            current = Some(DiffHunk {
+                old_start: header.old_start,
+                old_lines: header.old_lines,
+                new_start: header.new_start,
+                new_lines: header.new_lines,
+                lines: Vec::new(),
+            });
+            continue;
+        }
+        let Some(hunk) = current.as_mut() else {
+            // `index`, mode lines, and `Binary files ... differ` carry no hunk.
+            continue;
+        };
+        let line = match parse_body_line(&line)? {
+            BodyLine::Line(line) => line,
+            BodyLine::NotText => {
+                // Git calls a NUL-free file text whatever its encoding, but a
+                // non-UTF-8 diff cannot travel through the JSON API.
+                text = false;
+                current = None;
+                file.hunks.clear();
+                *budget = DiffBudget(start_budget);
+                continue;
             }
+        };
+        if !budget.take(&line.text) {
+            close_hunk(&mut current, &mut file.hunks);
+            return Ok(Section::Truncated);
         }
+        hunk.lines.push(line);
+    }
+    if !text {
+        file.hunks.clear();
+        return Ok(Section::NotText);
+    }
+    close_hunk(&mut current, &mut file.hunks);
+    Ok(Section::Filled)
+}
+
+/// Move a finished hunk out of the parser state.
+fn close_hunk(current: &mut Option<DiffHunk>, hunks: &mut Vec<DiffHunk>) {
+    if let Some(hunk) = current.take() {
+        hunks.push(hunk);
     }
 }
 
-/// Line counts from a hunk header (`@@ -a[,b] +c[,d] @@`).
-fn parse_hunk_header(line: &[u8]) -> Option<(usize, usize)> {
+/// One hunk header: `@@ -old_start[,old_lines] +new_start[,new_lines] @@`.
+struct HunkHeader {
+    old_start: usize,
+    old_lines: usize,
+    new_start: usize,
+    new_lines: usize,
+}
+
+fn parse_hunk_header(line: &[u8]) -> Option<HunkHeader> {
     let line = std::str::from_utf8(line).ok()?;
     let rest = line.strip_prefix("@@ -")?;
     let (old_part, rest) = rest.split_once(' ')?;
     let (new_part, _) = rest.split_once(" @")?;
     // The old range's dash was consumed with the `@@ -` prefix.
-    let (additions, deletions) = (
-        range_count(new_part.strip_prefix('+')?),
-        range_count(old_part),
-    );
-    Some((additions, deletions))
+    let (old_start, old_lines) = range(old_part)?;
+    let (new_start, new_lines) = range(new_part.strip_prefix('+')?)?;
+    Some(HunkHeader {
+        old_start,
+        old_lines,
+        new_start,
+        new_lines,
+    })
 }
 
-fn range_count(range: &str) -> usize {
+/// Position and line count of one hunk range; an omitted count means one line.
+fn range(range: &str) -> Option<(usize, usize)> {
     match range.split_once(',') {
-        Some((_, count)) => count.parse().unwrap_or(0),
-        None => 1,
+        Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+        None => Some((range.parse().ok()?, 1)),
     }
+}
+
+/// Outcome of classifying one hunk body line.
+enum BodyLine {
+    Line(DiffLine),
+    NotText,
+}
+
+/// Strip the patch prefix and newline from one hunk body line.
+fn parse_body_line(line: &[u8]) -> Result<BodyLine, Error> {
+    let Ok(text) = std::str::from_utf8(line) else {
+        return Ok(BodyLine::NotText);
+    };
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let (kind, payload) = match text.as_bytes().first() {
+        Some(b' ') => (DiffLineKind::Context, &text[1..]),
+        Some(b'+') => (DiffLineKind::Added, &text[1..]),
+        Some(b'-') => (DiffLineKind::Deleted, &text[1..]),
+        // `\ No newline at end of file` marks the preceding line.
+        Some(b'\\') => (DiffLineKind::NoNewline, ""),
+        _ => return Err(Error::Unsupported("Git diff output is malformed".into())),
+    };
+    Ok(BodyLine::Line(DiffLine {
+        kind,
+        text: payload.to_owned(),
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn entry_stats(
         entry: &DiffEntry,
@@ -1513,6 +1433,13 @@ mod tests {
         )
     }
 
+    fn hunks(entry: &DiffEntry) -> &[DiffHunk] {
+        match &entry.body {
+            DiffBody::Synthetic(hunks) => hunks,
+            DiffBody::Stream => panic!("expected synthesized hunks"),
+        }
+    }
+
     fn assert_stats_only_matches(
         path: &str,
         bytes: &[u8],
@@ -1521,11 +1448,11 @@ mod tests {
         binary: bool,
         too_large: bool,
     ) {
-        let full = untracked_entry(path.to_owned(), 0o100644, bytes, size, true);
-        let stats = untracked_entry(path.to_owned(), 0o100644, bytes, size, false);
-        assert!(full.patch.is_some(), "{path}");
-        assert!(stats.patch.is_none(), "{path}");
+        let full = untracked_entry(path.to_owned(), bytes, size, true);
+        let stats = untracked_entry(path.to_owned(), bytes, size, false);
         assert_eq!(entry_stats(&stats), entry_stats(&full), "{path}");
+        assert!(hunks(&stats).is_empty(), "{path}");
+        assert_eq!(hunks(&full).is_empty(), additions == 0, "{path}");
         assert_eq!(stats.status, "untracked", "{path}");
         assert_eq!(stats.additions, additions, "{path}");
         assert_eq!(stats.deletions, 0, "{path}");
@@ -1534,7 +1461,7 @@ mod tests {
     }
 
     #[test]
-    fn stats_only_untracked_entries_keep_the_stats_without_a_patch() {
+    fn stats_only_untracked_entries_keep_the_stats_without_hunks() {
         assert_stats_only_matches("new.txt", b"one\ntwo\n", 8, 2, false, false);
         assert_stats_only_matches("last.txt", b"one", 3, 1, false, false);
         assert_stats_only_matches("image.bin", b"\0\x01\x02", 3, 0, true, false);
@@ -1546,17 +1473,10 @@ mod tests {
     #[test]
     fn non_utf8_untracked_files_become_binary_entries() {
         let bytes = b"\x83e\x83X\x83g\n";
-        let entry = untracked_entry(
-            "legacy.txt".into(),
-            0o100644,
-            bytes,
-            bytes.len() as u64,
-            true,
-        );
+        let entry = untracked_entry("legacy.txt".into(), bytes, bytes.len() as u64, true);
         assert!(entry.binary);
         assert!(!entry.too_large);
-        let patch = entry.patch.expect("patch");
-        assert!(patch.contains("Binary files /dev/null and b/legacy.txt differ"));
+        assert!(hunks(&entry).is_empty());
     }
 
     #[test]
@@ -1578,27 +1498,34 @@ mod tests {
         assert!(parse_batch_check(b"1111 blob x\n").is_err());
     }
 
+    fn body(line: &[u8]) -> Option<(DiffLineKind, String)> {
+        match parse_body_line(line).expect("body line") {
+            BodyLine::Line(line) => Some((line.kind, line.text)),
+            BodyLine::NotText => None,
+        }
+    }
+
     #[test]
-    fn patch_lines_report_non_utf8_text_instead_of_failing() {
-        let mut result = DiffResult {
-            patch: "kept\n".into(),
-            files: Vec::new(),
-            truncated: false,
-        };
-        assert!(matches!(
-            append_patch_line(&mut result, b"+ascii\n"),
-            PatchLine::Appended
-        ));
-        assert!(matches!(
-            append_patch_line(&mut result, b"-\x83e\n"),
-            PatchLine::NotText
-        ));
-        assert!(matches!(
-            append_patch_line(&mut result, b"+ascii\n"),
-            PatchLine::Appended
-        ));
-        assert_eq!(result.patch, "kept\n+ascii\n+ascii\n");
-        assert!(!result.truncated);
+    fn hunk_body_lines_lose_their_patch_prefix_but_keep_cr_and_unicode() {
+        assert_eq!(
+            body(b" context\n"),
+            Some((DiffLineKind::Context, "context".to_owned()))
+        );
+        assert_eq!(
+            body(b"+added\r\n"),
+            Some((DiffLineKind::Added, "added\r".to_owned()))
+        );
+        assert_eq!(
+            body("- 語".as_bytes()),
+            Some((DiffLineKind::Deleted, " 語".to_owned()))
+        );
+        assert_eq!(
+            body(b"\\ No newline at end of file\n"),
+            Some((DiffLineKind::NoNewline, String::new()))
+        );
+        // A non-UTF-8 diff body cannot travel through the JSON API.
+        assert_eq!(body(b"-\x83e\n"), None);
+        assert!(parse_body_line(b"Binary files differ\n").is_err());
     }
 
     #[tokio::test]
@@ -1620,115 +1547,77 @@ mod tests {
     }
 
     #[test]
-    fn full_untracked_entries_keep_the_unified_diff_patch() {
+    fn untracked_entries_carry_added_hunks_without_git_headers() {
         let bytes = b"one\ntwo\n";
-        let entry = untracked_entry("new.txt".into(), 0o100755, bytes, bytes.len() as u64, true);
-        let patch = entry.patch.expect("patch");
-        assert!(
-            patch.starts_with(
-                "diff --git a/new.txt b/new.txt\nnew file mode 100755\nindex 0000000.."
-            )
+        let entry = untracked_entry("new.txt".into(), bytes, bytes.len() as u64, true);
+        let hunks = hunks(&entry);
+        assert_eq!(hunks.len(), 1);
+        let hunk = &hunks[0];
+        assert_eq!(
+            (
+                hunk.old_start,
+                hunk.old_lines,
+                hunk.new_start,
+                hunk.new_lines
+            ),
+            (0, 0, 1, 2)
         );
-        assert!(patch.contains("\n--- /dev/null\n+++ b/new.txt\n"));
-        assert!(patch.ends_with("\n@@ -0,0 +1,2 @@\n+one\n+two\n"));
+        let lines: Vec<(DiffLineKind, &str)> = hunk
+            .lines
+            .iter()
+            .map(|line| (line.kind, line.text.as_str()))
+            .collect();
+        assert_eq!(
+            lines,
+            [(DiffLineKind::Added, "one"), (DiffLineKind::Added, "two")]
+        );
+        assert!(!entry.binary);
+        assert_eq!(entry.additions, 2);
     }
 
     #[test]
-    fn untracked_patch_hunk_headers_match_git_format() {
-        let single = text_untracked_patch("new.txt", 0o100644, b"one\n", "one\n");
-        assert!(single.contains("\n@@ -0,0 +1 @@\n+one\n"));
+    fn unterminated_untracked_files_end_with_a_newline_marker() {
+        let entry = untracked_entry("one.txt".into(), b"one", 3, true);
+        let lines: Vec<(DiffLineKind, &str)> = hunks(&entry)[0]
+            .lines
+            .iter()
+            .map(|line| (line.kind, line.text.as_str()))
+            .collect();
+        assert_eq!(
+            lines,
+            [(DiffLineKind::Added, "one"), (DiffLineKind::NoNewline, "")]
+        );
+        assert_eq!(entry.additions, 1);
 
-        let multiple = text_untracked_patch("new.txt", 0o100644, b"one\ntwo\n", "one\ntwo\n");
-        assert!(multiple.contains("\n@@ -0,0 +1,2 @@\n+one\n+two\n"));
-
-        let unterminated = text_untracked_patch("new.txt", 0o100644, b"one", "one");
-        assert!(unterminated.contains("\n@@ -0,0 +1 @@\n+one\n\\ No newline at end of file\n"));
+        let empty = untracked_entry("empty.txt".into(), b"", 0, true);
+        assert!(hunks(&empty).is_empty());
+        assert_eq!(empty.additions, 0);
     }
 
     #[test]
-    fn empty_untracked_patches_have_no_file_body_headers() {
-        let patch = text_untracked_patch("empty.txt", 0o100644, b"", "");
-        assert_eq!(
-            patch,
-            "diff --git a/empty.txt b/empty.txt\nnew file mode 100644\nindex 0000000..e69de29\n"
-        );
-        assert!(!patch.contains("--- "));
-        assert!(!patch.contains("+++ "));
-        assert!(!patch.contains("@@ "));
+    fn oversized_and_binary_untracked_entries_carry_no_hunks() {
+        let binary = untracked_entry("image.png".into(), b"\0x", 2, true);
+        assert!(binary.binary);
+        assert!(hunks(&binary).is_empty());
+        let large = untracked_entry("large.txt".into(), b"x\n", MAX_CONTENT as u64 + 1, true);
+        assert!(large.too_large);
+        assert!(hunks(&large).is_empty());
     }
 
     #[test]
-    fn oversized_binary_untracked_patches_omit_the_truncated_blob_hash() {
-        let bytes = b"\0x";
-        let small = binary_untracked_patch("image.png", 0o100644, bytes, bytes.len() as u64);
-        assert!(small.contains("\nindex 0000000.."));
-        assert!(small.contains("Binary files /dev/null and b/image.png differ"));
-        let large = binary_untracked_patch("image.png", 0o100644, bytes, MAX_CONTENT as u64 + 1);
-        assert!(!large.contains("\nindex "));
-        assert!(large.contains("Binary files /dev/null and b/image.png differ"));
-    }
+    fn hunk_budget_drops_lines_but_keeps_the_stats() {
+        let entry = untracked_entry("three.txt".into(), b"one\ntwo\nthree\n", 14, true);
+        let (kept, exceeded) = charge_hunks(hunks(&entry).to_vec(), &mut DiffBudget(5));
+        assert!(exceeded);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].lines.len(), 1);
+        assert_eq!(kept[0].lines[0].text, "one");
+        // Statistics describe the file, not the truncated preview.
+        assert_eq!(kept[0].new_lines, 3);
 
-    #[test]
-    fn patch_paths_are_quoted_only_when_git_would_quote_them() {
-        assert_eq!(quote_patch_path("a/plain.txt"), "a/plain.txt");
-        assert_eq!(quote_patch_path("a/we ird.txt"), "a/we ird.txt");
-        assert_eq!(quote_patch_path("a/日本語.txt"), "a/日本語.txt");
-        assert_eq!(quote_patch_path("a/quo\"te"), "\"a/quo\\\"te\"");
-        assert_eq!(quote_patch_path("a/tab\tname"), "\"a/tab\\tname\"");
-        assert_eq!(quote_patch_path("a/back\\slash"), "\"a/back\\\\slash\"");
-        assert_eq!(quote_patch_path("a/\u{1}"), "\"a/\\001\"");
-        assert_eq!(quote_patch_path("a/\u{7f}"), "\"a/\\177\"");
-    }
-
-    #[test]
-    fn untracked_patches_quote_paths_git_would_escape() {
-        let patch = text_untracked_patch("quo\"te", 0o100644, b"one\n", "one\n");
-        assert!(patch.starts_with("diff --git \"a/quo\\\"te\" \"b/quo\\\"te\"\n"));
-        assert!(patch.contains("\n--- /dev/null\n+++ \"b/quo\\\"te\"\n"));
-        let binary = binary_untracked_patch("tab\tname", 0o100644, b"\0", 1);
-        assert!(binary.contains("Binary files /dev/null and \"b/tab\\tname\" differ"));
-    }
-
-    #[test]
-    fn buffer_headers_replace_both_temporary_copies_with_the_repository_path() {
-        let headers = BufferHeaders::new("src/note.txt", true, true);
-        assert_eq!(
-            headers.replacement(b"diff --git a/tmp/x b/tmp/y\n"),
-            Some("diff --git a/src/note.txt b/src/note.txt\n")
-        );
-        assert_eq!(
-            headers.replacement(b"--- a/tmp/x\n"),
-            Some("--- a/src/note.txt\n")
-        );
-        assert_eq!(
-            headers.replacement(b"+++ b/tmp/y\n"),
-            Some("+++ b/src/note.txt\n")
-        );
-        assert_eq!(
-            headers.replacement(b"index 1111111..2222222 100644\n"),
-            None
-        );
-
-        let removed = BufferHeaders::new("gone.txt", true, false);
-        assert_eq!(
-            removed.replacement(b"+++ b/tmp/y\n"),
-            Some("+++ /dev/null\n")
-        );
-        let added = BufferHeaders::new("new.txt", false, true);
-        assert_eq!(added.replacement(b"--- a/tmp/x\n"), Some("--- /dev/null\n"));
-        let quoted = BufferHeaders::new("tab\tname", true, true);
-        assert_eq!(
-            quoted.replacement(b"diff --git a/tmp/x b/tmp/y\n"),
-            Some("diff --git \"a/tab\\tname\" \"b/tab\\tname\"\n")
-        );
-        assert_eq!(
-            quoted.replacement(b"Binary files a/tmp/x and b/tmp/y differ\n"),
-            Some("Binary files \"a/tab\\tname\" and \"b/tab\\tname\" differ\n")
-        );
-        assert_eq!(
-            removed.replacement(b"Binary files a/tmp/x and b/tmp/y differ\n"),
-            Some("Binary files a/gone.txt and /dev/null differ\n")
-        );
+        let (complete, exceeded) = charge_hunks(hunks(&entry).to_vec(), &mut DiffBudget::new());
+        assert!(!exceeded);
+        assert_eq!(complete[0].lines.len(), 3);
     }
 
     fn diff_entry(path: &str) -> DiffEntry {
@@ -1740,7 +1629,7 @@ mod tests {
             deletions: 0,
             binary: false,
             too_large: false,
-            patch: None,
+            body: DiffBody::Stream,
         }
     }
 
@@ -1876,17 +1765,27 @@ mod tests {
         assert_eq!(unquote(b"\"bad\\"), None);
     }
 
+    fn header(line: &[u8]) -> Option<(usize, usize, usize, usize)> {
+        parse_hunk_header(line).map(|header| {
+            (
+                header.old_start,
+                header.old_lines,
+                header.new_start,
+                header.new_lines,
+            )
+        })
+    }
+
     #[test]
-    fn hunk_headers_report_added_and_deleted_line_counts() {
-        assert_eq!(parse_hunk_header(b"@@ -1,2 +3,4 @@\n"), Some((4, 2)));
-        assert_eq!(parse_hunk_header(b"@@ -1 +1 @@\n"), Some((1, 1)));
-        assert_eq!(parse_hunk_header(b"@@ -10 +10,0 @@\n"), Some((0, 1)));
-        assert_eq!(
-            parse_hunk_header(b"@@ -1,2 +3,4 @@ fn name()\n"),
-            Some((4, 2))
-        );
-        assert_eq!(parse_hunk_header(b"-old line\n"), None);
-        assert_eq!(parse_hunk_header(b"@@ malformed @@\n"), None);
-        assert_eq!(parse_hunk_header(b"@@ -\xff +1 @@\n"), None);
+    fn hunk_headers_report_positions_and_line_counts() {
+        assert_eq!(header(b"@@ -1,2 +3,4 @@\n"), Some((1, 2, 3, 4)));
+        assert_eq!(header(b"@@ -1 +1 @@\n"), Some((1, 1, 1, 1)));
+        assert_eq!(header(b"@@ -10 +10,0 @@\n"), Some((10, 1, 10, 0)));
+        assert_eq!(header(b"@@ -0,0 +1 @@\n"), Some((0, 0, 1, 1)));
+        assert_eq!(header(b"@@ -1,2 +3,4 @@ fn name()\n"), Some((1, 2, 3, 4)));
+        assert_eq!(header(b"-old line\n"), None);
+        assert_eq!(header(b"@@ malformed @@\n"), None);
+        assert_eq!(header(b"@@ -1,2 +3,4 @@"), Some((1, 2, 3, 4)));
+        assert_eq!(header(b"@@ -\xff +1 @@\n"), None);
     }
 }

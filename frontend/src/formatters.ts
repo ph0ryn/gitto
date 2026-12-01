@@ -15,7 +15,7 @@ export function formatDateTime(seconds: number) {
 // stated elsewhere in the UI.
 const SIZE_UNITS = ["B", "KiB", "MiB", "GiB"] as const;
 
-/** Content limit the server applies to previews and patches. */
+/** Content limit the server applies to previews and diff text. */
 export const MAX_PREVIEW_BYTES = 2 * 1024 * 1024;
 
 export function formatBytes(size: number | null) {

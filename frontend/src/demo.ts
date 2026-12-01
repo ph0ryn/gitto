@@ -4,6 +4,7 @@ import { lineChanges } from "./diffLines";
 import type { SearchResult } from "./searchResults";
 import type {
   Commit,
+  DiffHunk,
   DiffView,
   FilePreview,
   FileView,
@@ -80,7 +81,7 @@ const branches: Record<string, string> = {
 };
 
 function diff(before: Snapshot, after: Snapshot, selectedPath = ""): DiffView {
-  const result: DiffView = { patch: "", files: [], truncated: false };
+  const result: DiffView = { files: [], truncated: false };
   const paths = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
   for (const path of paths) {
     if (selectedPath && path !== selectedPath) continue;
@@ -102,6 +103,20 @@ function diff(before: Snapshot, after: Snapshot, selectedPath = ""): DiffView {
     }
     const status =
       before[path] === undefined ? "added" : after[path] === undefined ? "deleted" : "modified";
+    // Shortcut: one hunk covering the whole newline-terminated demo file; use a
+    // diff library for arbitrary data.
+    const hunk: DiffHunk = {
+      oldStart: oldLines.length ? 1 : 0,
+      oldLines: oldLines.length,
+      newStart: newLines.length ? 1 : 0,
+      newLines: newLines.length,
+      lines: [
+        ...oldLines.slice(0, start).map((text) => ({ kind: "context" as const, text })),
+        ...oldLines.slice(start, oldEnd).map((text) => ({ kind: "deleted" as const, text })),
+        ...newLines.slice(start, newEnd).map((text) => ({ kind: "added" as const, text })),
+        ...newLines.slice(newEnd).map((text) => ({ kind: "context" as const, text })),
+      ],
+    };
     result.files.push({
       path,
       oldPath: null,
@@ -110,19 +125,8 @@ function diff(before: Snapshot, after: Snapshot, selectedPath = ""): DiffView {
       deletions: oldEnd - start,
       binary: false,
       tooLarge: false,
+      hunks: hunk.lines.length > 0 ? [hunk] : [],
     });
-    // shortcut: one hunk per small, newline-terminated demo file; use a diff library for arbitrary data.
-    result.patch += [
-      `diff --git a/${path} b/${path}`,
-      `--- ${before[path] === undefined ? "/dev/null" : `a/${path}`}`,
-      `+++ ${after[path] === undefined ? "/dev/null" : `b/${path}`}`,
-      `@@ -${oldLines.length ? 1 : 0},${oldLines.length} +${newLines.length ? 1 : 0},${newLines.length} @@`,
-      ...oldLines.slice(0, start).map((line) => ` ${line}`),
-      ...oldLines.slice(start, oldEnd).map((line) => `-${line}`),
-      ...newLines.slice(start, newEnd).map((line) => `+${line}`),
-      ...newLines.slice(newEnd).map((line) => ` ${line}`),
-      "",
-    ].join("\n");
   }
   return result;
 }
@@ -145,7 +149,15 @@ function localEntries(
       path: file.path,
       oldPath: file.oldPath,
       status,
-      stats: { ...file, status },
+      stats: {
+        path: file.path,
+        oldPath: file.oldPath,
+        status,
+        additions: file.additions,
+        deletions: file.deletions,
+        binary: file.binary,
+        tooLarge: file.tooLarge,
+      },
     };
   });
 }
@@ -202,7 +214,6 @@ function search(files: Snapshot, query: string): SearchResult {
 function textFileView(
   path: string,
   content: string,
-  files: Snapshot,
   comparison: [Snapshot, Snapshot],
   removed: boolean,
 ): FilePreview {
@@ -210,7 +221,7 @@ function textFileView(
   const count = Math.max(1, content.split("\n").length - Number(content.endsWith("\n")));
   const changes = removed
     ? [{ line: 1, endLine: count, kind: "deleted" as const }]
-    : lineChanges(diff(...comparison, path).patch, count);
+    : lineChanges(diff(...comparison, path), count);
   return {
     entry: { name: path.slice(path.lastIndexOf("/") + 1), path, kind: "blob", size },
     path,
@@ -265,15 +276,15 @@ export const demoFetch: typeof fetch = async (input, init) => {
     if (!worktreeView) {
       if (!Object.hasOwn(files, path)) return error(`File not found: ${path}`, 404);
       const parent = commit.parents.length ? snapshots[commit.parents[0]] : {};
-      return Response.json(textFileView(path, files[path], files, [parent, files], false));
+      return Response.json(textFileView(path, files[path], [parent, files], false));
     }
     const removed = (inHead && (!inIndex || !inWorktree)) || (!inHead && inIndex && !inWorktree);
     if (removed) {
       const content = inHead ? snapshots[headId][path] : index[path];
-      return Response.json(textFileView(path, content, files, [index, worktree], true));
+      return Response.json(textFileView(path, content, [index, worktree], true));
     }
     if (!inWorktree) return error(`File not found: ${path}`, 404);
-    return Response.json(textFileView(path, worktree[path], files, [head, worktree], false));
+    return Response.json(textFileView(path, worktree[path], [head, worktree], false));
   }
   if (
     !["/api/commits", "/api/tree", "/api/file", "/api/search", "/api/diff"].includes(url.pathname)
@@ -336,7 +347,9 @@ export const demoFetch: typeof fetch = async (input, init) => {
         if (file.path in untracked) file.status = "untracked";
       }
     }
-    if (query.get("statsOnly") === "true") view.patch = "";
+    if (query.get("statsOnly") === "true") {
+      for (const file of view.files) file.hunks = [];
+    }
     return Response.json(view);
   }
   const selected =

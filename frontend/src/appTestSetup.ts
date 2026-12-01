@@ -3,7 +3,36 @@ import { afterEach, vi } from "vite-plus/test";
 
 import { lineChanges } from "./diffLines";
 
-import type { DiffView, TreeEntry } from "./types";
+import type { DiffHunk, DiffLineKind, DiffView, FileDiff, TreeEntry } from "./types";
+
+/** One hunk with its line counts derived from the lines, for test fixtures. */
+export function hunk(
+  oldStart: number,
+  newStart: number,
+  lines: Array<[DiffLineKind, string]>,
+): DiffHunk {
+  return {
+    oldStart,
+    newStart,
+    oldLines: lines.filter(([kind]) => kind === "context" || kind === "deleted").length,
+    newLines: lines.filter(([kind]) => kind === "context" || kind === "added").length,
+    lines: lines.map(([kind, text]) => ({ kind, text })),
+  };
+}
+
+export function diffFile(path: string, overrides: Partial<FileDiff> = {}): FileDiff {
+  return {
+    path,
+    oldPath: null,
+    status: "modified",
+    additions: 1,
+    deletions: 1,
+    binary: false,
+    tooLarge: false,
+    hunks: [],
+    ...overrides,
+  };
+}
 
 export const repo = {
   appVersion: "9.8.7",
@@ -89,17 +118,15 @@ export function installFetch(
     conflicts: withStats(statusData.conflicts, "unstaged"),
   });
   const diffData = (options.diffData ?? {
-    patch: "@@ -1 +1 @@\n-old\n+new",
     files: [
-      {
-        path: "README.md",
-        oldPath: null,
-        status: "modified",
-        additions: 1,
-        deletions: 1,
-        binary: false,
-        tooLarge: false,
-      },
+      diffFile("README.md", {
+        hunks: [
+          hunk(1, 1, [
+            ["deleted", "old"],
+            ["added", "new"],
+          ]),
+        ],
+      }),
     ],
     truncated: false,
   }) as DiffView;
@@ -158,7 +185,7 @@ export function installFetch(
           removed,
           changes: removed
             ? [{ line: 1, endLine: count, kind: "deleted" }]
-            : lineChanges(diffData.patch, count),
+            : lineChanges(diffData, count),
           changesTruncated: removed
             ? false
             : diffData.truncated || diffData.files.some((file) => file.tooLarge),
@@ -183,7 +210,6 @@ export function installFetch(
                 ? statusData.untracked
                 : [...statusData.unstaged, ...statusData.conflicts];
           return response({
-            patch: "",
             truncated: false,
             files: entries.map((entry) => ({
               ...entry,
@@ -191,6 +217,7 @@ export function installFetch(
               deletions: 1,
               binary: false,
               tooLarge: false,
+              hunks: [],
               ...options.stats?.[`${source}:${entry.path}`],
             })),
           });

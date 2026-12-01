@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import App from "./app";
 import { demoFetch } from "./demo";
-import { parseDiff } from "./diffLines";
 
 import type { SearchResult } from "./searchResults";
 import type { DiffView, TreeEntry } from "./types";
@@ -109,7 +108,7 @@ describe("Demo API consistency", () => {
     { source: "unstaged", before: "index", after: "worktree" },
     { source: "untracked", before: null, after: "worktree" },
   ])(
-    "keeps $source status, counts, patches, and file contents consistent",
+    "keeps $source status, counts, hunks, and file contents consistent",
     async ({ source, before, after }) => {
       const status = await read<
         Record<
@@ -124,40 +123,44 @@ describe("Demo API consistency", () => {
       >("/api/status");
       const view = await read<DiffView>(`/api/diff?source=${source}`);
       const stats = await read<DiffView>(`/api/diff?source=${source}&statsOnly=true`);
-      expect(stats).toEqual({ ...view, patch: "" });
+      expect(stats).toEqual({
+        ...view,
+        files: view.files.map((file) => ({ ...file, hunks: [] })),
+      });
       expect(view.files.map(({ path, status, oldPath }) => ({ path, status, oldPath }))).toEqual(
         status[source].map(({ path, status, oldPath }) => ({ path, status, oldPath })),
       );
-      expect(status[source].map((entry) => entry.stats)).toEqual(view.files);
+      expect(status[source].map((entry) => entry.stats)).toEqual(
+        view.files.map(({ path, oldPath, status, additions, deletions, binary, tooLarge }) => ({
+          path,
+          oldPath,
+          status,
+          additions,
+          deletions,
+          binary,
+          tooLarge,
+        })),
+      );
       for (const file of view.files) {
         const path = encodeURIComponent(file.path);
         const single = await read<DiffView>(`/api/diff?source=${source}&path=${path}`);
         expect(single.files).toEqual([file]);
-        const rows = parseDiff(single.patch);
-        expect(rows.filter((row) => row.newLine !== null && row.oldLine === null)).toHaveLength(
-          file.additions,
-        );
-        expect(rows.filter((row) => row.oldLine !== null && row.newLine === null)).toHaveLength(
-          file.deletions,
-        );
+        const lines = file.hunks.flatMap((hunk) => hunk.lines);
+        expect(lines.filter((line) => line.kind === "added")).toHaveLength(file.additions);
+        expect(lines.filter((line) => line.kind === "deleted")).toHaveLength(file.deletions);
         const oldContent = before
           ? (await read<{ content: string }>(`/api/file?source=${before}&path=${path}`)).content
           : "";
         const next = await read<{ content: string; size: number }>(
           `/api/file?source=${after}&path=${path}`,
         );
-        expect(
-          rows
-            .filter((row) => row.oldLine !== null)
-            .map((row) => `${row.text.slice(1)}\n`)
-            .join(""),
-        ).toBe(oldContent);
-        expect(
-          rows
-            .filter((row) => row.newLine !== null)
-            .map((row) => `${row.text.slice(1)}\n`)
-            .join(""),
-        ).toBe(next.content);
+        const side = (kinds: string[]) =>
+          lines
+            .filter((line) => kinds.includes(line.kind))
+            .map((line) => `${line.text}\n`)
+            .join("");
+        expect(side(["context", "deleted"])).toBe(oldContent);
+        expect(side(["context", "added"])).toBe(next.content);
         expect(next.size).toBe(new TextEncoder().encode(next.content).length);
       }
     },

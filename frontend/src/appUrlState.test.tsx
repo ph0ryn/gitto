@@ -5,7 +5,7 @@ import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import App from "./app";
-import { installFetch, registerCleanup, repo, response, tree } from "./appTestSetup";
+import { hunk, installFetch, registerCleanup, repo, response, tree } from "./appTestSetup";
 
 describe("URL view state", () => {
   registerCleanup();
@@ -235,11 +235,12 @@ describe("URL view state", () => {
       deletions: 1,
       binary: false,
       tooLarge: false,
+      hunks: [hunk(1, 0, [["deleted", "removed"]])],
     };
-    const other = { ...deleted, path: "other.ts", status: "modified", additions: 1 };
+    const other = { ...deleted, path: "other.ts", status: "modified", additions: 1, hunks: [] };
     const fetchMock = installFetch({
-      diffData: { files: [deleted], patch: "@@ -1 +0,0 @@\n-removed", truncated: true },
-      commitStats: { files: [deleted, other], patch: "", truncated: false },
+      diffData: { files: [deleted], truncated: true },
+      commitStats: { files: [deleted, other], truncated: false },
     });
     render(<App />);
     expect(await screen.findByRole("heading", { name: "gone.ts" })).toBeVisible();

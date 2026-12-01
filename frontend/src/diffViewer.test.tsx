@@ -5,11 +5,21 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 import DiffViewer from "./diffViewer";
 import { MAX_HIGHLIGHT_BYTES } from "./syntaxHighlight";
 
-import type { DiffFile } from "./types";
+import type { DiffHunk, DiffLineKind, DiffView, FileDiff } from "./types";
 
 afterEach(cleanup);
 
-function file(path: string, overrides: Partial<DiffFile> = {}): DiffFile {
+function hunk(oldStart: number, newStart: number, lines: Array<[DiffLineKind, string]>): DiffHunk {
+  return {
+    oldStart,
+    newStart,
+    oldLines: lines.filter(([kind]) => kind === "context" || kind === "deleted").length,
+    newLines: lines.filter(([kind]) => kind === "context" || kind === "added").length,
+    lines: lines.map(([kind, text]) => ({ kind, text })),
+  };
+}
+
+function file(path: string, overrides: Partial<FileDiff> = {}): FileDiff {
   return {
     path,
     oldPath: null,
@@ -18,18 +28,27 @@ function file(path: string, overrides: Partial<DiffFile> = {}): DiffFile {
     deletions: 1,
     binary: false,
     tooLarge: false,
+    hunks: [],
     ...overrides,
   };
 }
 
-function largePatch(path: string, lines: number) {
-  return [
-    "--- /dev/null",
-    `+++ b/${path}`,
-    `@@ -0,0 +1,${lines} @@`,
-    ...Array.from({ length: lines }, () => "+x"),
-    "",
-  ].join("\n");
+function added(path: string, lines: number): FileDiff {
+  return file(path, {
+    additions: lines,
+    deletions: 0,
+    hunks: [
+      hunk(
+        0,
+        1,
+        Array.from({ length: lines }, (): [DiffLineKind, string] => ["added", "x"]),
+      ),
+    ],
+  });
+}
+
+function view(files: FileDiff[], truncated = false): DiffView {
+  return { files, truncated };
 }
 
 describe("DiffViewer", () => {
@@ -37,9 +56,7 @@ describe("DiffViewer", () => {
     const content = `const name = "${"語".repeat(90000)}";\r`;
     expect(new TextEncoder().encode(content).length).toBeGreaterThan(MAX_HIGHLIGHT_BYTES);
     const { container } = render(
-      <DiffViewer
-        view={{ patch: `@@ -0,0 +1 @@\n+${content}\n`, files: [file("main.ts")], truncated: false }}
-      />,
+      <DiffViewer view={view([file("main.ts", { hunks: [hunk(0, 1, [["added", content]])] })])} />,
     );
 
     expect(
@@ -50,26 +67,8 @@ describe("DiffViewer", () => {
   });
 
   it("bounds displayed lines across files and offers the next page", () => {
-    const patch = [
-      "--- /dev/null",
-      "+++ b/one.ts",
-      "@@ -0,0 +1,600 @@",
-      ...Array.from({ length: 600 }, () => "+const one = 1;"),
-      "diff --git a/two.ts b/two.ts",
-      "--- /dev/null",
-      "+++ b/two.ts",
-      "@@ -0,0 +1,600 @@",
-      ...Array.from({ length: 600 }, () => "+const two = 2;"),
-      "",
-    ].join("\n");
     const { container } = render(
-      <DiffViewer
-        view={{
-          patch,
-          files: [file("one.ts"), file("two.ts"), file("omitted.ts")],
-          truncated: false,
-        }}
-      />,
+      <DiffViewer view={view([added("one.ts", 600), added("two.ts", 600), file("omitted.ts")])} />,
     );
 
     expect(container.querySelectorAll("tbody tr[aria-label^='Added line']")).toHaveLength(1000);
@@ -85,11 +84,7 @@ describe("DiffViewer", () => {
   });
 
   it("reveals lines beyond the first 1,000 on demand", () => {
-    const { container } = render(
-      <DiffViewer
-        view={{ patch: largePatch("main.ts", 1200), files: [file("main.ts")], truncated: false }}
-      />,
-    );
+    const { container } = render(<DiffViewer view={view([added("main.ts", 1200)])} />);
     expect(container.querySelectorAll("tbody tr[aria-label^='Added line']")).toHaveLength(1000);
     expect(screen.queryByRole("row", { name: "Added line 1200" })).not.toBeInTheDocument();
 
@@ -103,16 +98,8 @@ describe("DiffViewer", () => {
   });
 
   it("resets the visible line budget when a different diff is shown", () => {
-    const first = {
-      patch: largePatch("one.ts", 1200),
-      files: [file("one.ts")],
-      truncated: false,
-    };
-    const second = {
-      patch: largePatch("two.ts", 1200),
-      files: [file("two.ts")],
-      truncated: false,
-    };
+    const first = view([added("one.ts", 1200)]);
+    const second = view([added("two.ts", 1200)]);
     const { rerender } = render(<DiffViewer view={first} />);
     fireEvent.click(screen.getByRole("button", { name: "Show 1,000 more lines" }));
     expect(screen.getByRole("row", { name: "Added line 1200" })).toBeInTheDocument();
@@ -130,28 +117,18 @@ describe("DiffViewer", () => {
   });
 
   it("keeps the expanded line budget when the same diff content refreshes", () => {
-    const view = {
-      patch: largePatch("one.ts", 1200),
-      files: [file("one.ts")],
-      truncated: false,
-    };
-    const { rerender } = render(<DiffViewer view={view} />);
+    const diff = view([added("one.ts", 1200)]);
+    const { rerender } = render(<DiffViewer view={diff} />);
     fireEvent.click(screen.getByRole("button", { name: "Show 1,000 more lines" }));
 
-    rerender(
-      <DiffViewer view={{ patch: view.patch, files: [file("one.ts")], truncated: false }} />,
-    );
+    rerender(<DiffViewer view={view([added("one.ts", 1200)])} />);
 
     expect(screen.getByRole("row", { name: "Added line 1200" })).toBeInTheDocument();
     expect(screen.queryByText(/Showing the first/)).not.toBeInTheDocument();
   });
 
   it("shows server truncation independently of the client line budget", () => {
-    render(
-      <DiffViewer
-        view={{ patch: largePatch("main.ts", 1200), files: [file("main.ts")], truncated: true }}
-      />,
-    );
+    render(<DiffViewer view={view([added("main.ts", 1200)], true)} />);
 
     expect(screen.getByText("Truncated")).toBeInTheDocument();
     expect(screen.getByText("Showing the first 1,000 of 1,200 lines.")).toBeInTheDocument();
@@ -161,21 +138,7 @@ describe("DiffViewer", () => {
   });
 
   it("does not call a file unchanged when truncation happens before its first source row", () => {
-    const patch = [
-      "--- /dev/null",
-      "+++ b/one.txt",
-      "@@ -0,0 +1,1000 @@",
-      ...Array.from({ length: 1000 }, () => "+first"),
-      "diff --git a/two.txt b/two.txt",
-      "--- /dev/null",
-      "+++ b/two.txt",
-      "@@ -0,0 +1 @@",
-      "+omitted",
-      "",
-    ].join("\n");
-    render(
-      <DiffViewer view={{ patch, files: [file("one.txt"), file("two.txt")], truncated: false }} />,
-    );
+    render(<DiffViewer view={view([added("one.txt", 1000), added("two.txt", 1)])} />);
 
     expect(screen.getByText("Showing the first 1,000 of 1,001 lines.")).toBeInTheDocument();
     expect(screen.queryByText("Truncated")).not.toBeInTheDocument();
@@ -186,11 +149,7 @@ describe("DiffViewer", () => {
   it("distinguishes oversized text from binary files", () => {
     render(
       <DiffViewer
-        view={{
-          patch: "",
-          files: [file("large.ts", { tooLarge: true }), file("image.png", { binary: true })],
-          truncated: false,
-        }}
+        view={view([file("large.ts", { tooLarge: true }), file("image.png", { binary: true })])}
       />,
     );
 
@@ -202,28 +161,45 @@ describe("DiffViewer", () => {
   it("resets syntax context across omitted source ranges", () => {
     render(
       <DiffViewer
-        view={{
-          patch:
-            "@@ -1 +1 @@\n-/* old\n+/* new\n@@ -10 +10 @@\n-const later = 1;\n+const later = 2;\n",
-          files: [file("main.ts")],
-          truncated: false,
-        }}
+        view={view([
+          file("main.ts", {
+            hunks: [
+              hunk(1, 1, [
+                ["deleted", "/* old"],
+                ["added", "/* new"],
+              ]),
+              hunk(10, 10, [
+                ["deleted", "const later = 1;"],
+                ["added", "const later = 2;"],
+              ]),
+            ],
+          }),
+        ])}
       />,
     );
     const later = screen.getByRole("row", { name: "Added line 10" });
     expect(later.querySelector(".hljs-keyword")).toHaveTextContent("const");
     expect(later.querySelector(".hljs-comment")).not.toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "Unchanged lines omitted" })).toBeInTheDocument();
   });
 
   it("puts addition signs in the gutter and preserves source syntax and blank lines", () => {
     const { container } = render(
       <DiffViewer
-        view={{
-          patch:
-            "diff --git a/new.ts b/new.ts\nnew file mode 100644\nindex 000..123\n--- /dev/null\n+++ b/new.ts\n@@ -0,0 +1,3 @@\n+const value = 1;\n+\n+console.log(value);\n",
-          files: [file("new.ts", { status: "added", additions: 3, deletions: 0 })],
-          truncated: false,
-        }}
+        view={view([
+          file("new.ts", {
+            status: "added",
+            additions: 3,
+            deletions: 0,
+            hunks: [
+              hunk(0, 1, [
+                ["added", "const value = 1;"],
+                ["added", ""],
+                ["added", "console.log(value);"],
+              ]),
+            ],
+          }),
+        ])}
       />,
     );
     const table = screen.getByRole("table", { name: "new.ts diff" });
@@ -234,8 +210,6 @@ describe("DiffViewer", () => {
     expect(
       within(table).getByRole("row", { name: "Added line 2" }).querySelector("code")?.textContent,
     ).toBe("");
-    expect(container).not.toHaveTextContent("new file mode");
-    expect(container).not.toHaveTextContent("@@");
     expect(container.querySelector(".hljs-addition")).not.toBeInTheDocument();
     expect(container.querySelector(".diff-summary")).not.toBeInTheDocument();
   });
@@ -243,30 +217,27 @@ describe("DiffViewer", () => {
   it("keeps file boundaries, hunk line numbers, header-like source, and newline notices", () => {
     render(
       <DiffViewer
-        view={{
-          patch: [
-            "diff --git a/one.txt b/one.txt",
-            "--- a/one.txt",
-            "+++ b/one.txt",
-            "@@ -10,2 +20,3 @@",
-            " context",
-            "--- old text",
-            "+++ new text",
-            "+extra",
-            "@@ -30 +40 @@",
-            "-old",
-            "+new",
-            "\\ No newline at end of file",
-            "diff --git a/two.txt b/two.txt",
-            "--- a/two.txt",
-            "+++ /dev/null",
-            "@@ -5 +0,0 @@",
-            "-deleted",
-            "",
-          ].join("\n"),
-          files: [file("one.txt"), file("two.txt", { status: "deleted" })],
-          truncated: false,
-        }}
+        view={view([
+          file("one.txt", {
+            hunks: [
+              hunk(10, 20, [
+                ["context", "context"],
+                ["deleted", "-- old text"],
+                ["added", "++ new text"],
+                ["added", "extra"],
+              ]),
+              hunk(30, 40, [
+                ["deleted", "old"],
+                ["added", "new"],
+                ["nonewline", ""],
+              ]),
+            ],
+          }),
+          file("two.txt", {
+            status: "deleted",
+            hunks: [hunk(5, 0, [["deleted", "deleted"]])],
+          }),
+        ])}
       />,
     );
     const first = screen.getByRole("table", { name: "one.txt diff" });
@@ -279,9 +250,9 @@ describe("DiffViewer", () => {
       within(first).getByRole("row", { name: "Added line 21" }).querySelector("code")?.textContent,
     ).toBe("++ new text");
     expect(within(first).getByRole("row", { name: "Unchanged lines omitted" })).toBeInTheDocument();
+    expect(within(first).getByText("No newline at end of file")).toBeInTheDocument();
     expect(within(first).getByRole("row", { name: "Deleted line 30" })).toHaveTextContent("old");
     expect(within(first).getByRole("row", { name: "Added line 40" })).toHaveTextContent("new");
-    expect(within(first).getByText("No newline at end of file")).toBeInTheDocument();
     expect(
       within(screen.getByRole("table", { name: "two.txt diff" })).getByRole("row", {
         name: "Deleted line 5",
@@ -293,11 +264,18 @@ describe("DiffViewer", () => {
   it("keeps multiline syntax spans balanced without running HTML or losing CRLF", () => {
     const { container } = render(
       <DiffViewer
-        view={{
-          patch: "@@ -1,2 +1,2 @@\n-/* old\n- */\n+/* new\r\n+<script>bad()</script> */\r\n",
-          files: [file("main.ts")],
-          truncated: false,
-        }}
+        view={view([
+          file("main.ts", {
+            hunks: [
+              hunk(1, 1, [
+                ["deleted", "/* old"],
+                ["deleted", " */"],
+                ["added", "/* new\r"],
+                ["added", "<script>bad()</script> */\r"],
+              ]),
+            ],
+          }),
+        ])}
       />,
     );
     const added = screen.getByRole("row", { name: "Added line 2" });
@@ -309,18 +287,13 @@ describe("DiffViewer", () => {
     ).toHaveTextContent("*/");
   });
 
-  it("shows metadata-only renames and binary states without raw patch metadata", () => {
+  it("shows metadata-only renames and binary states without raw diff metadata", () => {
     render(
       <DiffViewer
-        view={{
-          patch:
-            "diff --git a/old.ts b/new.ts\nsimilarity index 100%\nrename from old.ts\nrename to new.ts\n",
-          files: [
-            file("new.ts", { oldPath: "old.ts", status: "renamed", additions: 0, deletions: 0 }),
-            file("image.png", { binary: true }),
-          ],
-          truncated: false,
-        }}
+        view={view([
+          file("new.ts", { oldPath: "old.ts", status: "renamed", additions: 0, deletions: 0 }),
+          file("image.png", { binary: true }),
+        ])}
       />,
     );
     expect(screen.getByText("old.ts → new.ts: No text changes.")).toBeInTheDocument();
@@ -332,11 +305,17 @@ describe("DiffViewer", () => {
   it("keeps a truncated preview explicit without claiming that omitted files have no changes", () => {
     render(
       <DiffViewer
-        view={{
-          patch: "@@ -1 +1 @@\n-old\n",
-          files: [file("one.ts"), file("two.ts")],
-          truncated: true,
-        }}
+        view={view(
+          [
+            file("one.ts", {
+              additions: 0,
+              deletions: 1,
+              hunks: [hunk(1, 0, [["deleted", "old"]])],
+            }),
+            file("two.ts"),
+          ],
+          true,
+        )}
       />,
     );
     expect(screen.getByText("Truncated")).toBeInTheDocument();
@@ -344,5 +323,10 @@ describe("DiffViewer", () => {
     expect(screen.queryByRole("button", { name: /Show .* more lines/ })).not.toBeInTheDocument();
     expect(screen.getByRole("row", { name: "Deleted line 1" })).toHaveTextContent("old");
     expect(screen.queryByText(/No text changes/)).not.toBeInTheDocument();
+  });
+
+  it("explains an empty diff when the response has no files", () => {
+    render(<DiffViewer view={view([])} />);
+    expect(screen.getByText("No diff.")).toBeInTheDocument();
   });
 });

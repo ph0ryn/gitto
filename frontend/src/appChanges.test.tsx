@@ -5,7 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vite-plus/test";
 
 import App from "./app";
-import { installFetch, registerCleanup, repo, status } from "./appTestSetup";
+import { diffFile, installFetch, registerCleanup, repo, status } from "./appTestSetup";
 
 import type {} from "./fileTree";
 
@@ -228,8 +228,8 @@ describe("App changes", () => {
         ...status,
         untracked: [{ path: "local.md", oldPath: null, status: "untracked" }],
       },
-      diffData: { patch: "@@ -1 +1 @@\n-old\n+new", files: [], truncated: true },
-      commitStats: { patch: "", files: commitFiles, truncated: false },
+      diffData: { files: [], truncated: true },
+      commitStats: { files: commitFiles, truncated: false },
     });
     const user = userEvent.setup();
     render(<App />);
@@ -295,7 +295,7 @@ describe("App changes", () => {
   });
 
   it("shows an empty commit without reporting the working tree as clean", async () => {
-    installFetch({ diffData: { patch: "", files: [], truncated: false } });
+    installFetch({ diffData: { files: [], truncated: false } });
     const user = userEvent.setup();
     render(<App />);
     await user.click(await screen.findByRole("button", { name: /最初のコミット/ }));
@@ -361,20 +361,15 @@ describe("App changes", () => {
     expect(screen.queryByRole("button", { name: "Content" })).not.toBeInTheDocument();
   });
 
-  it("shows binary diff files even when the patch body is empty", async () => {
+  it("shows binary diff files even when the diff body is empty", async () => {
     installFetch({
       diffData: {
-        patch: "",
         files: [
-          {
-            path: "image.png",
-            oldPath: null,
-            status: "modified",
+          diffFile("image.png", {
             additions: 0,
             deletions: 0,
             binary: true,
-            tooLarge: false,
-          },
+          }),
         ],
         truncated: false,
       },

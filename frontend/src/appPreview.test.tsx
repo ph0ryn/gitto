@@ -4,7 +4,16 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vite-plus/test";
 
 import App from "./app";
-import { installFetch, registerCleanup, repo, response, status, tree } from "./appTestSetup";
+import {
+  diffFile,
+  hunk,
+  installFetch,
+  registerCleanup,
+  repo,
+  response,
+  status,
+  tree,
+} from "./appTestSetup";
 
 import type {} from "./fileTree";
 
@@ -87,7 +96,19 @@ describe("App preview", () => {
                   changes: [],
                   changesTruncated: false,
                 }
-              : { patch: "@@ -1 +1 @@\n-old\n+next", files: [], truncated: false },
+              : {
+                  files: [
+                    diffFile("next.ts", {
+                      hunks: [
+                        hunk(1, 1, [
+                          ["deleted", "old"],
+                          ["added", "next"],
+                        ]),
+                      ],
+                    }),
+                  ],
+                  truncated: false,
+                },
           ),
         );
       });
@@ -208,7 +229,19 @@ describe("App preview", () => {
                     changes: [],
                     changesTruncated: false,
                   }
-                : { patch: "@@ -1 +1 @@\n-old\n+obsolete", files: [], truncated: false },
+                : {
+                    files: [
+                      diffFile("next.ts", {
+                        hunks: [
+                          hunk(1, 1, [
+                            ["deleted", "old"],
+                            ["added", "obsolete"],
+                          ]),
+                        ],
+                      }),
+                    ],
+                    truncated: false,
+                  },
             fails ? 500 : 200,
           ),
         );
