@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -164,12 +165,17 @@ func (e *CommandError) Error() string {
 // runGitCommand executes Git in dir with the read-only options and the scrubbed
 // environment that every read shares.
 func runGitCommand(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	return runGitInput(ctx, dir, nil, args...)
+}
+
+func runGitInput(ctx context.Context, dir string, input io.Reader, args ...string) ([]byte, error) {
 	argv := make([]string, 0, len(args)+3)
 	argv = append(argv, "--no-pager", "--no-optional-locks", "--no-replace-objects")
 	argv = append(argv, args...)
 
 	cmd := exec.CommandContext(ctx, gitExecutable, argv...)
 	cmd.Dir = dir
+	cmd.Stdin = input
 	cmd.Env = append(scrubbedEnv(), "GIT_NO_LAZY_FETCH=1")
 
 	var stdout, stderr bytes.Buffer

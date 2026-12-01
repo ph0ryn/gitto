@@ -293,18 +293,24 @@ func readConflict(ctx context.Context, repo gitread.Repository, path string) (Fi
 	} else {
 		data = preview(path, *disk)
 	}
+	var labels []string
+	var entries []gitread.TreeEntry
 	for i, label := range [...]string{"Base", "Ours", "Theirs"} {
-		object, err := readEntry(ctx, repo, stages[i+1])
-		if err != nil {
-			return FileContent{}, fmt.Errorf("read %s: %w", label, err)
-		}
-		if object != nil {
-			value := preview(path, *object)
-			data.Versions = append(data.Versions, FileVersion{Label: label, Text: value.Text, Binary: value.Binary, Truncated: value.Truncated})
+		if entry := stages[i+1]; entry != nil {
+			labels = append(labels, label)
+			entries = append(entries, *entry)
 		}
 	}
-	if len(data.Versions) == 0 {
+	if len(entries) == 0 {
 		return FileContent{}, errors.New("file has no unmerged index stages")
+	}
+	objects, err := repo.ReadObjects(ctx, entries, fileLimit)
+	if err != nil {
+		return FileContent{}, fmt.Errorf("read conflict versions: %w", err)
+	}
+	for i, object := range objects {
+		value := preview(path, object)
+		data.Versions = append(data.Versions, FileVersion{Label: labels[i], Text: value.Text, Binary: value.Binary, Truncated: value.Truncated})
 	}
 	return data, nil
 }

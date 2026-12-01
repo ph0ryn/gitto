@@ -48,4 +48,23 @@ func TestReadGitObjectFromNamedVersions(t *testing.T) {
 	if err != nil || absent != nil {
 		t.Fatalf("missing object = %+v, %v", absent, err)
 	}
+
+	objects, err := repo.ReadObjects(ctx, []TreeEntry{*stages[0], *entry, *stages[0]}, 100)
+	if err != nil || len(objects) != 3 {
+		t.Fatalf("batch objects = %+v, %v", objects, err)
+	}
+	for i, want := range []string{"index\n", "head\n", "index\n"} {
+		if string(objects[i].Content) != want {
+			t.Fatalf("batch object %d = %+v, want %q", i, objects[i], want)
+		}
+	}
+	large, err := repo.ReadObjects(ctx, []TreeEntry{*entry}, 3)
+	if err != nil || len(large) != 1 || !large[0].Truncated || large[0].Size != 5 || len(large[0].Content) != 0 {
+		t.Fatalf("limited batch objects = %+v, %v", large, err)
+	}
+	missing := *entry
+	missing.OID = "0000000000000000000000000000000000000000"
+	if _, err := repo.ReadObjects(ctx, []TreeEntry{missing}, 100); err == nil {
+		t.Fatal("batch read accepted a missing object")
+	}
 }
