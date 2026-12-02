@@ -133,7 +133,10 @@ function setLocation(path: string) {
   window.history.replaceState(null, "", path);
 }
 
-beforeEach(() => setLocation("/"));
+beforeEach(() => {
+  setLocation("/");
+  document.title = "gitto";
+});
 
 afterEach(() => {
   cleanup();
@@ -151,6 +154,20 @@ function deferred<T>() {
 }
 
 describe("repository route", () => {
+  it("uses the repository name in the tab title until the repository closes", async () => {
+    setLocation(`${WORKSPACE}?rev=HEAD`);
+    const { client, view } = harness();
+    view.mockResolvedValue(workingView({ name: "sample-repo" }));
+    render(<App createClient={() => client} />);
+
+    expect(document.title).toBe("gitto");
+    const close = await screen.findByRole("button", { name: "Close repository" });
+    expect(document.title).toBe("sample-repo | gitto");
+
+    await userEvent.setup().click(close);
+    expect(document.title).toBe("gitto");
+  });
+
   it("shows the gitto . usage on the empty root page", () => {
     const createClient = vi.fn();
     render(<App createClient={createClient} />);

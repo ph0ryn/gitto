@@ -185,6 +185,16 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
   const revisionPicker = "revisionPicker" in urlState && urlState.revisionPicker === true;
   const urlError = "error" in urlState ? urlState.error : undefined;
   const selectedPath = selection?.path;
+  const repositoryName = snapshot?.view.name;
+
+  useEffect(() => {
+    if (repositoryName === undefined) return;
+    const previousTitle = document.title;
+    document.title = `${repositoryName} | gitto`;
+    return () => {
+      document.title = previousTitle;
+    };
+  }, [repositoryName]);
 
   useEffect(() => {
     expandedRef.current = expanded;
