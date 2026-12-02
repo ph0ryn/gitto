@@ -424,6 +424,39 @@ describe("revision selection", () => {
 });
 
 describe("refresh and connection", () => {
+  it("reuses the whole commit diff until the selected ref points to another commit", async () => {
+    setLocation(`${WORKSPACE}?rev=branch:main&view=diff&compare=committed`);
+    const { client, view, diff } = harness();
+    const source = new FakeSource();
+    view.mockResolvedValue(fixedView());
+    render(
+      <App createClient={() => client} createSource={() => source as unknown as EventSource} />,
+    );
+    expect(await screen.findByRole("row", { name: "Deleted line 2" })).toBeInTheDocument();
+
+    view.mockResolvedValue(fixedView({ name: "metadata refreshed", generation: "srv/3" }));
+    await act(async () =>
+      source.onmessage?.(new MessageEvent("message", { data: '{"generation":"srv/3"}' })),
+    );
+    expect(screen.getByText("metadata refreshed")).toBeInTheDocument();
+    expect(diff).toHaveBeenCalledTimes(1);
+
+    const next = fixedView();
+    view.mockResolvedValue({
+      ...next,
+      generation: "srv/4",
+      target: { ...next.target, oid: HEAD },
+    });
+    await act(async () =>
+      source.onmessage?.(new MessageEvent("message", { data: '{"generation":"srv/4"}' })),
+    );
+    expect(diff).toHaveBeenCalledTimes(2);
+    expect(diff).toHaveBeenLastCalledWith(
+      expect.objectContaining({ oid: HEAD }),
+      expect.anything(),
+    );
+  });
+
   it("reloads the overview when a read reports a stale generation", async () => {
     setLocation(`${WORKSPACE}?view=file&path=README.md&compare=worktree`);
     const { client, view, file } = harness();

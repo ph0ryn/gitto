@@ -177,7 +177,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
   });
 
   const workspaceRef = useRef<HTMLDivElement>(null);
-  const loadedRef = useRef(false);
+  const lastSnapshotRef = useRef<Snapshot | null>(null);
   const expandedRef = useRef<ReadonlySet<string>>(expanded);
   const skipRef = useRef<{ readonly key: string; readonly token: number } | null>(null);
   const historyOidRef = useRef<string | undefined>(undefined);
@@ -199,7 +199,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
 
   const refresh = useCallback(() => setRefreshToken((token) => token + 1), []);
   const refreshIfLoaded = useCallback(() => {
-    if (loadedRef.current) refresh();
+    if (lastSnapshotRef.current !== null) refresh();
   }, [refresh]);
 
   // Read the overview, then the trees and the Viewer content of the same target,
@@ -224,10 +224,11 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
           selection,
           directories,
           revisionPicker,
+          lastSnapshotRef.current,
           controller.signal,
         );
         if (cancelled) return;
-        loadedRef.current = true;
+        lastSnapshotRef.current = result;
         setSnapshot(result);
         setInitialError(null);
         setRefreshError(null);
@@ -239,7 +240,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
         }
       } catch (error) {
         if (cancelled || isAbort(error)) return;
-        if (!loadedRef.current) setInitialError(errorMessage(error));
+        if (lastSnapshotRef.current === null) setInitialError(errorMessage(error));
         else setRefreshError(errorMessage(error));
       }
     })();
@@ -670,13 +671,6 @@ function formatBytes(size: number): string {
   return `${Number(value.toFixed(1))} GiB`;
 }
 
-type Loaded = {
-  readonly view: ViewPayload;
-  readonly selection: Selection;
-  readonly trees: ReadonlyMap<string, readonly FileNode[]>;
-  readonly viewer: ViewerData;
-};
-
 /**
  * One transaction: the overview of the selection, then every expanded tree and
  * the Viewer content with the same OID and generation. A stale generation makes
@@ -687,14 +681,24 @@ async function loadSnapshot(
   selection: Selection,
   directories: readonly string[],
   revisionPicker: boolean,
+  previous: Snapshot | null,
   signal: AbortSignal,
-): Promise<Loaded> {
+): Promise<Snapshot> {
   for (let attempt = 0; ; attempt++) {
     try {
       const payload = await client.view(selectorParams(selection.revision), signal);
       const view = normalizeView(payload);
       const adjusted = adjustSelection(selection, view, revisionPicker);
       const target = targetParams(view);
+      // The overview still resolves moving refs. A whole commit diff already
+      // on screen can be reused when the resolved commit and selection agree.
+      const reuseDiff =
+        !target.working &&
+        adjusted.path === undefined &&
+        previous?.viewer.kind === "diff" &&
+        !previous.view.target.working &&
+        previous.view.target.oid === target.oid &&
+        selectionKey(previous.selection) === selectionKey(adjusted);
       const [treeEntries, viewer] = await Promise.all([
         Promise.all(
           directories.map(async (dir) => {
@@ -702,7 +706,7 @@ async function loadSnapshot(
             return [dir, tree.nodes ?? []] as const;
           }),
         ),
-        readViewer(client, adjusted, view, signal),
+        reuseDiff ? previous.viewer : readViewer(client, adjusted, view, signal),
       ]);
       return { view, selection: adjusted, trees: new Map(treeEntries), viewer };
     } catch (error) {
