@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/ph0ryn/gitto/internal/version"
 )
 
 func TestSecretIsStableAndRejectsInvalidData(t *testing.T) {
@@ -42,6 +45,22 @@ func TestApplicationAddress(t *testing.T) {
 		got, err := applicationAddress(input)
 		if got != want || ((err != nil) != (want == "")) {
 			t.Errorf("applicationAddress(%q) = %q, %v; want %q", input, got, err, want)
+		}
+	}
+}
+
+func TestVersionFlag(t *testing.T) {
+	original := version.Version
+	version.Version = "1.2.3"
+	t.Cleanup(func() { version.Version = original })
+
+	for _, flag := range []string{"--version", "-v"} {
+		var out bytes.Buffer
+		if err := run([]string{flag}, &out); err != nil {
+			t.Fatalf("run(%q): %v", flag, err)
+		}
+		if got, want := out.String(), "gitto 1.2.3\n"; got != want {
+			t.Errorf("run(%q) output = %q, want %q", flag, got, want)
 		}
 	}
 }

@@ -58,6 +58,7 @@ function workingView(overrides: Partial<ViewPayload> = {}): ViewPayload {
     ],
     changes: [],
     generation: "srv/1",
+    version: "0.2.1",
     ...overrides,
   };
 }
@@ -213,6 +214,15 @@ describe("tab layout", () => {
     expect(
       screen.getByRole("complementary", { name: "File tree" }).querySelectorAll(".tree-row"),
     ).toHaveLength(rootNodes.length);
+  });
+
+  it("renders dev version without a leading v prefix", async () => {
+    setLocation(`${WORKSPACE}?rev=HEAD`);
+    const { client, view } = harness();
+    view.mockResolvedValue(workingView({ version: "dev" }));
+    render(<App createClient={() => client} />);
+
+    expect(await screen.findByText("dev")).toBeInTheDocument();
   });
 });
 

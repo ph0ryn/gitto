@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/ph0ryn/gitto/internal/gitread"
 	"github.com/ph0ryn/gitto/internal/server"
+	"github.com/ph0ryn/gitto/internal/version"
 )
 
 const (
@@ -24,19 +26,23 @@ const (
 )
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	if err := run(os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "gitto: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(args []string) error {
-	const usage = "usage: gitto <repository-directory> | gitto --status | gitto --stop"
+func run(args []string, out io.Writer) error {
+	const usage = "usage: gitto <repository-directory> | gitto --status | gitto --stop | gitto --version"
 	if len(args) != 1 {
 		return errors.New(usage)
 	}
-	if args[0] == "-h" || args[0] == "--help" {
-		fmt.Println(usage)
+	switch args[0] {
+	case "-h", "--help":
+		fmt.Fprintln(out, usage)
+		return nil
+	case "-v", "--version":
+		fmt.Fprintf(out, "gitto %s\n", version.Current())
 		return nil
 	}
 	state, err := stateDirectory()
@@ -59,9 +65,9 @@ func run(args []string) error {
 			return err
 		}
 		if running {
-			fmt.Println("gitto is running")
+			fmt.Fprintln(out, "gitto is running")
 		} else {
-			fmt.Println("gitto is stopped")
+			fmt.Fprintln(out, "gitto is stopped")
 		}
 		return nil
 	case "--stop":
@@ -70,9 +76,9 @@ func run(args []string) error {
 			return err
 		}
 		if stopped {
-			fmt.Println("gitto stopped")
+			fmt.Fprintln(out, "gitto stopped")
 		} else {
-			fmt.Println("gitto is already stopped")
+			fmt.Fprintln(out, "gitto is already stopped")
 		}
 		return nil
 	case "serve":
@@ -86,7 +92,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println(url)
+	fmt.Fprintln(out, url)
 	return openBrowser(url)
 }
 

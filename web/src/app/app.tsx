@@ -21,7 +21,6 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import packageJson from "../../package.json";
 import {
   COMPARISONS,
   createClient as createApiClient,
@@ -653,7 +652,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
             <img src="/favicon.ico" alt="" aria-hidden="true" width={16} height={16} />
             <strong>Gitto</strong>
             <span>A read-only local Git browser</span>
-            <span>v{packageJson.version}</span>
+            {snapshot.view.version && <span>{formatVersion(snapshot.view.version)}</span>}
           </span>
         </footer>
       </main>
@@ -961,4 +960,11 @@ function searchSelection(base: Selection, query: string): Selection {
     view: "search",
     query,
   };
+}
+
+function formatVersion(version: string): string {
+  if (!version || version === "dev") {
+    return version;
+  }
+  return version.startsWith("v") ? version : `v${version}`;
 }

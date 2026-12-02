@@ -61,6 +61,7 @@ export type ViewPayload = {
   readonly refs: readonly Ref[];
   readonly changes: readonly Change[];
   readonly generation: Generation;
+  readonly version: string;
 };
 
 export type TreePayload = {

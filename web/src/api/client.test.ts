@@ -163,6 +163,7 @@ describe("payload helpers", () => {
     refs: [{ name: "main", kind: "branch" }],
     changes: [],
     generation: "server/3",
+    version: "0.2.1",
   };
 
   it("carries the overview target into subordinate reads", () => {

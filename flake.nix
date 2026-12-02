@@ -1,5 +1,5 @@
 {
-  description = "Local read-only Git viewer";
+  description = "A read-only viewer for local Git repositories";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
@@ -17,7 +17,7 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          version = (builtins.fromJSON (builtins.readFile ./web/package.json)).version;
+          version = "0.2.1";
           frontend = pkgs.stdenvNoCC.mkDerivation {
             pname = "gitto-frontend";
             inherit version;
@@ -42,6 +42,11 @@
             src = self;
             vendorHash = "sha256-K8UhSbtLVIoVPsl2q46J0JbyOEUm41BUmvQqt9OrnhE=";
             subPackages = [ "cmd/gitto" ];
+            ldflags = [
+              "-s"
+              "-w"
+              "-X github.com/ph0ryn/gitto/internal/version.Version=${version}"
+            ];
             postConfigure = "cp -r ${frontend} web/dist";
             doCheck = false;
             passthru = { inherit frontend; };

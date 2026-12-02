@@ -16,6 +16,7 @@ import (
 
 	"github.com/ph0ryn/gitto/internal/browse"
 	"github.com/ph0ryn/gitto/internal/gitread"
+	"github.com/ph0ryn/gitto/internal/version"
 	"github.com/ph0ryn/gitto/internal/workspace"
 )
 
@@ -43,6 +44,7 @@ type overview struct {
 	Refs       []gitread.Ref    `json:"refs"`
 	Changes    []gitread.Change `json:"changes"`
 	Generation string           `json:"generation"`
+	Version    string           `json:"version"`
 }
 
 // NewBrowser creates the read-only, same-origin HTTP handler for a server run.
@@ -178,7 +180,8 @@ func (b *browser) view(w http.ResponseWriter, r *http.Request, state *viewReposi
 	}
 	data := overview{
 		Root: state.repo.Root, Name: filepath.Base(state.repo.Root), Target: target,
-		Refs: append([]gitread.Ref{}, refs...), Changes: append([]gitread.Change{}, changes...), Generation: generation,
+		Refs: append([]gitread.Ref{}, refs...), Changes: append([]gitread.Change{}, changes...),
+		Generation: generation, Version: version.Current(),
 	}
 	if target.Working {
 		state.mu.Lock()

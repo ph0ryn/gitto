@@ -45,6 +45,8 @@ export async function verifyContract({ baseOrigin, workspaceId, fixture }) {
   assert.equal(live.target.working, true, "/view must resolve HEAD to the worktree");
   assert.equal(live.target.oid, fixture.initialCommit, "HEAD must still name the initial commit");
   assert.equal(typeof live.generation, "string");
+  assert.equal(typeof live.version, "string");
+  assert.ok(live.version.length > 0, "/view must include a non-empty version");
 
   const sides = live.changes
     .filter((change) => change.path === partial)

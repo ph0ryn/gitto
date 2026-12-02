@@ -58,12 +58,13 @@ func TestBrowserViewTreeAndStaleGeneration(t *testing.T) {
 	view := get(base+"/view", http.StatusOK)
 	var data struct {
 		Generation string
+		Version    string
 		Changes    []struct{ Path string }
 	}
 	if err := json.Unmarshal(view.Body.Bytes(), &data); err != nil {
 		t.Fatal(err)
 	}
-	if len(data.Changes) != 1 || data.Changes[0].Path != "working.txt" || data.Generation == "" {
+	if len(data.Changes) != 1 || data.Changes[0].Path != "working.txt" || data.Generation == "" || data.Version == "" {
 		t.Fatalf("unexpected view: %s", view.Body.String())
 	}
 	tree := get(base+"/tree?working=true&generation="+data.Generation, http.StatusOK)
