@@ -293,6 +293,52 @@ func TestPatchBinaryDisablesTextconvAndExternalDiff(t *testing.T) {
 	assertPatchExcludes(t, patch, "TEXTCONV-RAN", "EXTERNAL-DIFF-RAN")
 }
 
+func TestPatchIgnoresSuppressBlankEmpty(t *testing.T) {
+	isolateGitEnv(t)
+	// fixture builds a repository whose only change is a hunk with an empty
+	// context line, read under diff.suppressBlankEmpty=true.
+	fixture := func(t *testing.T) (Repository, string) {
+		t.Helper()
+		root := filepath.Join(t.TempDir(), "repo")
+		initRepository(t, root)
+		commitFile(t, root, "blank.txt", "one\n\ntwo\n", "base")
+		writeFile(t, root, "blank.txt", "one\n\ntwo changed\n")
+		gitFixture(t, root, "config", "diff.suppressBlankEmpty", "true")
+		return mustDiscover(t, root), root
+	}
+	// The hunk keeps the one-character prefix on every line, so the empty
+	// context line stays " " rather than becoming an empty line.
+	const hunkLines = " one\n \n-two\n+two changed\n"
+
+	t.Run("worktree patch from git diff", func(t *testing.T) {
+		repo, root := fixture(t)
+
+		// Premise: plain Git under that configuration drops the prefix.
+		premise := gitFixture(t, root, "diff")
+		if !strings.Contains(premise, "\n one\n\n-two\n+two changed\n") {
+			t.Fatalf("plain git diff did not suppress the empty context line prefix, so the fixture proves nothing:\n%q", premise)
+		}
+
+		patch, err := repo.Patch(context.Background(), Unstaged, "")
+		if err != nil {
+			t.Fatalf("Patch(unstaged): %v", err)
+		}
+		assertPatchContains(t, patch, hunkLines)
+	})
+
+	t.Run("committed patch from git diff-tree", func(t *testing.T) {
+		repo, root := fixture(t)
+		gitFixture(t, root, "commit", "-qam", "change")
+		oid := strings.TrimSpace(gitFixture(t, root, "rev-parse", "HEAD"))
+
+		patch, err := repo.Patch(context.Background(), Committed, oid)
+		if err != nil {
+			t.Fatalf("Patch(committed): %v", err)
+		}
+		assertPatchContains(t, patch, hunkLines)
+	})
+}
+
 func TestPatchRejectsUnsupportedInput(t *testing.T) {
 	isolateGitEnv(t)
 	root := filepath.Join(t.TempDir(), "repo")

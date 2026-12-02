@@ -456,6 +456,30 @@ func assertParsedFiles(t *testing.T, patch []byte, result DiffResult, want map[s
 	}
 }
 
+func TestReadDiffIgnoresSuppressBlankEmpty(t *testing.T) {
+	isolateGitEnv(t)
+	dir := filepath.Join(t.TempDir(), "repo")
+	initRepository(t, dir)
+	commitFile(t, dir, "blank.txt", "one\n\ntwo\n", "base")
+	writeWorktreeFile(t, dir, "blank.txt", "one\n\ntwo changed\n")
+	git(t, dir, "config", "diff.suppressBlankEmpty", "true")
+
+	result, err := ReadDiff(context.Background(), mustDiscover(t, dir), Target{Working: true},
+		FileRequest{Path: "blank.txt", Compare: gitread.Unstaged})
+	if err != nil {
+		t.Fatalf("ReadDiff(unstaged): %v", err)
+	}
+	want := diffFile("blank.txt", "", "modified", false,
+		hunk(1, 3, 1, 3,
+			contextLine("one", 1, 1),
+			contextLine("", 2, 2),
+			deletedLine("two", 3),
+			addedLine("two changed", 3)))
+	if !reflect.DeepEqual(result.Files, []DiffFile{want}) {
+		t.Fatalf("ReadDiff(unstaged) files = %+v, want %+v", result.Files, []DiffFile{want})
+	}
+}
+
 func diffFile(path, oldPath, kind string, binary bool, hunks ...Hunk) DiffFile {
 	if hunks == nil {
 		hunks = []Hunk{}

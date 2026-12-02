@@ -11,6 +11,34 @@ import (
 	"github.com/ph0ryn/gitto/internal/gitread"
 )
 
+func TestReadFileIgnoresSuppressBlankEmpty(t *testing.T) {
+	isolateGitEnv(t)
+	dir := filepath.Join(t.TempDir(), "repo")
+	initRepository(t, dir)
+	commitFile(t, dir, "blank.txt", "one\n\ntwo\nthree\n", "base")
+	writeWorktreeFile(t, dir, "blank.txt", "one\n\ntwo changed\nthree\n")
+	git(t, dir, "config", "diff.suppressBlankEmpty", "true")
+
+	ctx := context.Background()
+	repo := mustDiscover(t, dir)
+	head, err := repo.Head(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, err := ReadFile(ctx, repo, Target{Working: true, OID: head.OID, Head: head},
+		FileRequest{Path: "blank.txt", Compare: gitread.Unstaged})
+	if err != nil {
+		t.Fatalf("ReadFile(unstaged): %v", err)
+	}
+	if value.Text != "one\n\ntwo changed\nthree\n" {
+		t.Fatalf("ReadFile(unstaged) text = %q", value.Text)
+	}
+	want := []FileMark{{Line: 3, Kind: "modified"}}
+	if !reflect.DeepEqual(value.Marks, want) {
+		t.Fatalf("ReadFile(unstaged) marks = %+v, want %+v", value.Marks, want)
+	}
+}
+
 func TestReadFileComparisonVersions(t *testing.T) {
 	ctx := context.Background()
 	repo := newTreeFixture(t)

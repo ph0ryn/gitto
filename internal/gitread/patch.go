@@ -91,9 +91,14 @@ func (repo Repository) Patch(ctx context.Context, compare Comparison, oid string
 // patchDiff runs one diff command with the shared options, the command-specific
 // options and the literal pathspecs.
 func (repo Repository) patchDiff(ctx context.Context, command string, commandOptions, paths []string) ([]byte, error) {
-	args := make([]string, 0, len(patchOptions)+len(commandOptions)+len(paths)+6)
+	args := make([]string, 0, len(patchOptions)+len(commandOptions)+len(paths)+8)
 	args = append(args,
+		// The configured diff configuration must not change the patch bytes:
+		// an unquoted path keeps the sections readable and an empty context
+		// line keeps its one-character prefix, which the hunk counters and the
+		// parser rely on.
 		"-c", "core.quotePath=false",
+		"-c", "diff.suppressBlankEmpty=false",
 		"--literal-pathspecs",
 		command,
 	)
