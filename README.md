@@ -1,6 +1,10 @@
-<h1 align="center">
-  <img src="docs/logo.png" alt="gitto" width="480">
-</h1>
+<div align="center">
+
+<img src="docs/logo.png" alt="gitto" width="480">
+
+A read-only viewer for local Git repositories.
+
+---
 
 [![CI](https://img.shields.io/github/actions/workflow/status/ph0ryn/gitto/ci.yml?branch=main&label=CI)](https://github.com/ph0ryn/gitto/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ph0ryn/gitto)](https://github.com/ph0ryn/gitto/releases)
@@ -8,7 +12,7 @@
 [![TypeScript](https://img.shields.io/github/package-json/dependency-version/ph0ryn/gitto/dev/typescript?filename=web%2Fpackage.json&label=TypeScript)](web/package.json)
 [![License](https://img.shields.io/github/license/ph0ryn/gitto)](LICENSE)
 
-ローカルの Git リポジトリにある作業中の変更や過去のコミットをブラウザで閲覧する、読み取り専用の Git ビューア。
+</div>
 
 ## Requirements
 
