@@ -54,6 +54,8 @@ func TestMonitorSubscribeAtomicSave(t *testing.T) {
 
 func TestMonitorIndexMetadataDoesNotTriggerRefresh(t *testing.T) {
 	repo := newWorktreeFixture(t)
+	git(t, repo.root, "update-index", "--split-index")
+	sharedIndex := git(t, repo.root, "rev-parse", "--path-format=absolute", "--shared-index-path")
 	writeFile(t, filepath.Join(repo.root, "notes.txt"), "staged content")
 	m := newTestMonitor(t)
 	target := repo.target()
@@ -63,8 +65,10 @@ func TestMonitorIndexMetadataDoesNotTriggerRefresh(t *testing.T) {
 	}
 	defer cancel()
 
-	// Some backends report access-time changes from reading the index as Chmod.
-	m.record(fsnotify.Event{Name: filepath.Join(repo.gitDir, "index"), Op: fsnotify.Chmod})
+	// Reading either part of a split index can emit a metadata-only event.
+	for _, path := range []string{filepath.Join(repo.gitDir, "index"), sharedIndex} {
+		m.record(fsnotify.Event{Name: path, Op: fsnotify.Chmod})
+	}
 	select {
 	case update := <-updates:
 		t.Fatalf("index metadata triggered an update: %+v", update)

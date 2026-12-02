@@ -431,10 +431,13 @@ func (m *Monitor) attributeLocked(batch map[string]fsnotify.Op) map[string]*targ
 	affected := make(map[string]*targetState, len(m.targets))
 	for _, t := range m.targets {
 		for path, op := range batch {
-			// Reading the index can emit Chmod (e.g. an access-time update
-			// on macOS). Its contents can only change with a write or replacement.
-			if op == fsnotify.Chmod && path == filepath.Join(t.spec.GitDir, "index") {
-				continue
+			// Git can touch the index and shared index timestamps while
+			// reading them. Writes and replacements still affect the view.
+			if op == fsnotify.Chmod && filepath.Dir(path) == t.spec.GitDir {
+				name := filepath.Base(path)
+				if name == "index" || strings.HasPrefix(name, "sharedindex.") {
+					continue
+				}
 			}
 			if t.watches(path) {
 				affected[t.key] = t
