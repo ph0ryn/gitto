@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 
 import {
   CodeView,
@@ -146,6 +146,9 @@ export function FileView({
 
 type PreparedRow = { type: "gap" } | { type: "line"; line: DiffLine; html: string };
 
+const MAX_INLINE_DIFF_ROWS = 1000;
+const DIFF_ROW_BATCH = 500;
+
 function displayPath(file: DiffFile): string {
   return file.oldPath && file.oldPath !== file.path ? `${file.oldPath} → ${file.path}` : file.path;
 }
@@ -217,6 +220,7 @@ function DiffFileView({
   onOpenLine: LineTarget;
 }) {
   const prepared = useMemo(() => prepareFile(file), [file]);
+  const [visibleRows, setVisibleRows] = useState(DIFF_ROW_BATCH);
   return (
     <section aria-label={file.path}>
       {showHeading ? <h3 className="diff-file-heading">{displayPath(file)}</h3> : null}
@@ -234,7 +238,7 @@ function DiffFileView({
           </tr>
         </thead>
         <tbody>
-          {prepared.rows.map((row, index) => {
+          {prepared.rows.slice(0, visibleRows).map((row, index) => {
             if (row.type === "gap") {
               return (
                 <tr key={`gap:${index}`} className="diff-gap" aria-label="Unchanged lines omitted">
@@ -280,7 +284,26 @@ function DiffFileView({
           })}
         </tbody>
       </table>
+      {visibleRows < prepared.rows.length ? (
+        <button
+          type="button"
+          className="load-more"
+          onClick={() => setVisibleRows((count) => count + DIFF_ROW_BATCH)}
+        >
+          Show more lines
+        </button>
+      ) : null}
     </section>
+  );
+}
+
+function CollapsibleDiffFile({ file, onOpenLine }: { file: DiffFile; onOpenLine: LineTarget }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary className="diff-file-heading">{displayPath(file)}</summary>
+      {open ? <DiffFileView file={file} showHeading={false} onOpenLine={onOpenLine} /> : null}
+    </details>
   );
 }
 
@@ -288,15 +311,18 @@ export function DiffView({ diff, onOpenLine }: { diff: DiffResult; onOpenLine: L
   const counts = useMemo(() => {
     let added = 0;
     let deleted = 0;
+    let rows = 0;
     for (const file of diff.files) {
+      rows += Math.max(0, file.hunks.length - 1);
       for (const hunk of file.hunks) {
+        rows += hunk.lines.length;
         for (const line of hunk.lines) {
           if (line.kind === "added") added++;
           else if (line.kind === "deleted") deleted++;
         }
       }
     }
-    return { added, deleted };
+    return { added, deleted, rows };
   }, [diff]);
   const binary = diff.files.filter((file) => file.binary);
   const text = diff.files.filter((file) => !file.binary);
@@ -325,14 +351,18 @@ export function DiffView({ diff, onOpenLine }: { diff: DiffResult; onOpenLine: L
           ))}
         </ul>
       ) : null}
-      {withHunks.map((file) => (
-        <DiffFileView
-          key={file.path}
-          file={file}
-          showHeading={showHeadings}
-          onOpenLine={onOpenLine}
-        />
-      ))}
+      {withHunks.map((file) =>
+        diff.files.length > 1 && counts.rows > MAX_INLINE_DIFF_ROWS ? (
+          <CollapsibleDiffFile key={file.path} file={file} onOpenLine={onOpenLine} />
+        ) : (
+          <DiffFileView
+            key={file.path}
+            file={file}
+            showHeading={showHeadings}
+            onOpenLine={onOpenLine}
+          />
+        ),
+      )}
       {withoutText.map((file) => (
         <p key={file.path} className="diff-message">
           {displayPath(file)}: No text changes.

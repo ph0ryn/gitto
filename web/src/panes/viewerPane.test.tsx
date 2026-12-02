@@ -316,6 +316,42 @@ describe("ViewerPane diff view", () => {
     expect(screen.queryByRole("row", { name: "Line 0 → 0" })).not.toBeInTheDocument();
   });
 
+  it("opens large commit diffs by file and reveals long patches in batches", async () => {
+    const user = userEvent.setup();
+    const onOpenLine = vi.fn();
+    const lines = Array.from({ length: 2200 }, (_, index) => ({
+      kind: "added",
+      text: `content ${index + 1}`,
+      oldLine: 0,
+      newLine: index + 1,
+    }));
+    renderPane({
+      view: "diff",
+      onOpenLine,
+      diff: {
+        files: [
+          {
+            path: "large.txt",
+            kind: "added",
+            hunks: [{ oldStart: 0, oldCount: 0, newStart: 1, newCount: lines.length, lines }],
+          },
+          diffResult.files[0],
+        ],
+      },
+    });
+
+    expect(screen.getByText("+2201")).toBeInTheDocument();
+    expect(screen.queryByRole("row", { name: "Added line 1" })).not.toBeInTheDocument();
+    await user.click(screen.getByText("large.txt", { exact: true }));
+    expect(await screen.findByText("content 1", { exact: true })).toBeInTheDocument();
+    expect(screen.queryByText("content 501", { exact: true })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Show more lines" }));
+    await user.click(screen.getByRole("row", { name: "Added line 501" }));
+    expect(onOpenLine).toHaveBeenCalledWith("large.txt", 501, "new");
+    expect(screen.queryByText("content 1001", { exact: true })).not.toBeInTheDocument();
+  });
+
   it("reports an empty diff", () => {
     renderPane({ view: "diff", diff: { files: [] } });
     expect(screen.getByText("No diff.")).toBeInTheDocument();
