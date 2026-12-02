@@ -246,12 +246,8 @@ func TestMonitorRescanRecoversLostRegistrations(t *testing.T) {
 	}
 }
 
-func TestMonitorReportsRegistrationErrorWithGeneration(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("directory permissions do not apply to root")
-	}
+func TestMonitorReportsIgnoreReadErrorWithGeneration(t *testing.T) {
 	repo := newWorktreeFixture(t)
-
 	m := newTestMonitor(t)
 	target := repo.target()
 	updates, cancel, err := m.Subscribe(target)
@@ -259,24 +255,16 @@ func TestMonitorReportsRegistrationErrorWithGeneration(t *testing.T) {
 		t.Fatalf("Subscribe: %v", err)
 	}
 	defer cancel()
-	before := m.Generation(target)
+	want := m.Generation(target) + 1
 
-	// A directory that cannot be read fails the recursive registration of the
-	// directory it appears in.
-	unreadable := filepath.Join(repo.root, "unreadable")
-	if err := os.Mkdir(unreadable, 0o000); err != nil {
-		t.Fatalf("create unreadable directory: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o755) })
+	atomicWrite(t, filepath.Join(repo.gitDir, "index"), "invalid Git index")
 
-	// The registration error and the generation it happened at arrive as one
-	// update, so a newer update cannot hide the failure.
-	update := waitUpdate(t, updates, before+1)
-	if update.Err == nil {
-		t.Fatal("registration error was not reported with the generation")
+	update := waitUpdate(t, updates, want)
+	if update.Err == nil || !strings.Contains(update.Err.Error(), "gitread: list ignored directories") {
+		t.Fatalf("watch error = %v, want ignored-directory read error", update.Err)
 	}
-	if update.Generation != before+1 {
-		t.Fatalf("generation with registration error = %d, want %d", update.Generation, before+1)
+	if update.Generation != want {
+		t.Fatalf("generation with read error = %d, want %d", update.Generation, want)
 	}
 }
 
