@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: pnpm --dir web install --frozen-lockfile
+      - run: pnpm --dir web check
+      - run: pnpm --dir web test --run
+      - run: pnpm --dir web build
+      - run: go test -race ./...
+      - name: Browser E2E
+        if: runner.os == 'Linux'
+        run: |
+          pnpm --dir e2e install --frozen-lockfile
+          pnpm --dir e2e test
+          go build -o "$RUNNER_TEMP/gitto" ./cmd/gitto
+          GITTO_BIN="$RUNNER_TEMP/gitto" pnpm --dir e2e test:e2e
