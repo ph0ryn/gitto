@@ -1,4 +1,6 @@
-# gitto
+<h1 align="center">
+  <img src="docs/logo.png" alt="gitto" width="480">
+</h1>
 
 [![CI](https://img.shields.io/github/actions/workflow/status/ph0ryn/gitto/ci.yml?branch=main&label=CI)](https://github.com/ph0ryn/gitto/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ph0ryn/gitto)](https://github.com/ph0ryn/gitto/releases)
