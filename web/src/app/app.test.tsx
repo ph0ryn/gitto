@@ -1,0 +1,521 @@
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+import { ApiError } from "../api/client";
+import App from "./app";
+
+import type {
+  ApiClient,
+  DiffQuery,
+  DiffResult,
+  FileContent,
+  FileQuery,
+  HistoryPayload,
+  HistoryQuery,
+  SearchQuery,
+  SearchResult,
+  SelectorParams,
+  TreeQuery,
+  ViewPayload,
+} from "../api/client";
+import type { Change } from "../panes/changesPane";
+import type { FileNode } from "../panes/filesPane";
+import type { HistoryCommit } from "../panes/historyPane";
+
+const HEAD = "a".repeat(40);
+const OTHER = "b".repeat(40);
+const WORKSPACE = "/w/Mp_123-G";
+
+const commit: HistoryCommit = {
+  oid: OTHER,
+  subject: "Fix the bug",
+  author: "Ada",
+  date: "2024-05-01T10:00:00Z",
+};
+
+const rootNodes: readonly FileNode[] = [
+  { path: "src", name: "src", kind: "tree" },
+  { path: "README.md", name: "README.md", kind: "blob" },
+  { path: "NOTES.md", name: "NOTES.md", kind: "blob" },
+];
+
+const srcNodes: readonly FileNode[] = [{ path: "src/main.ts", name: "main.ts", kind: "blob" }];
+
+const tracked: readonly Change[] = [
+  { path: "src/main.ts", kind: "modified", comparison: "staged" },
+];
+
+function workingView(overrides: Partial<ViewPayload> = {}): ViewPayload {
+  return {
+    root: "/tmp/gitto",
+    name: "gitto",
+    target: { working: true, oid: HEAD, head: { oid: HEAD, branch: "main" } },
+    refs: [
+      { name: "main", kind: "branch" },
+      { name: "v1.0", kind: "tag" },
+    ],
+    changes: [],
+    generation: "srv/1",
+    ...overrides,
+  };
+}
+
+function fixedView(overrides: Partial<ViewPayload> = {}): ViewPayload {
+  return workingView({
+    target: { working: false, oid: OTHER, head: { oid: HEAD, branch: "main" } },
+    generation: "srv/2",
+    ...overrides,
+  });
+}
+
+function fileContent(path: string, text = `// ${path}\n`): FileContent {
+  return { path, text, size: text.length };
+}
+
+function renameDiff(): DiffResult {
+  return {
+    files: [
+      {
+        path: "src/new.ts",
+        oldPath: "src/old.ts",
+        kind: "renamed",
+        hunks: [
+          {
+            oldStart: 1,
+            oldCount: 2,
+            newStart: 1,
+            newCount: 2,
+            lines: [
+              { kind: "context", text: "same", oldLine: 1, newLine: 1 },
+              { kind: "deleted", text: "before", oldLine: 2, newLine: 0 },
+              { kind: "added", text: "after", oldLine: 0, newLine: 2 },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+}
+
+function harness() {
+  const view = vi.fn<(query: SelectorParams, signal?: AbortSignal) => Promise<ViewPayload>>();
+  const tree =
+    vi.fn<(query: TreeQuery, signal?: AbortSignal) => Promise<{ nodes: readonly FileNode[] }>>();
+  const history = vi.fn<(query: HistoryQuery, signal?: AbortSignal) => Promise<HistoryPayload>>();
+  const file = vi.fn<(query: FileQuery, signal?: AbortSignal) => Promise<FileContent>>();
+  const diff = vi.fn<(query: DiffQuery, signal?: AbortSignal) => Promise<DiffResult>>();
+  const search = vi.fn<(query: SearchQuery, signal?: AbortSignal) => Promise<SearchResult>>();
+
+  view.mockImplementation(async () => workingView());
+  tree.mockImplementation(async ({ dir }) => ({
+    nodes: dir === "" ? rootNodes : dir === "src" ? srcNodes : [],
+  }));
+  history.mockImplementation(async () => ({ commits: [commit], hasMore: false }));
+  file.mockImplementation(async ({ path }) => fileContent(path));
+  diff.mockImplementation(async () => ({ files: renameDiff().files }));
+  search.mockImplementation(async () => ({ files: [], truncated: false }));
+
+  const client: ApiClient = { view, tree, history, file, diff, search };
+  return { client, view, tree, history, file, diff, search };
+}
+
+class FakeSource {
+  onopen: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  close = vi.fn();
+}
+
+function setLocation(path: string) {
+  window.history.replaceState(null, "", path);
+}
+
+beforeEach(() => setLocation("/"));
+
+afterEach(() => {
+  cleanup();
+  setLocation("/");
+  vi.restoreAllMocks();
+  Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+});
+
+function deferred<T>() {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+describe("repository route", () => {
+  it("shows the gitto . usage on the empty root page", () => {
+    const createClient = vi.fn();
+    render(<App createClient={createClient} />);
+
+    expect(screen.getByText("No repository open")).toBeInTheDocument();
+    expect(screen.getByText(/gitto \./)).toBeInTheDocument();
+    expect(createClient).not.toHaveBeenCalled();
+  });
+
+  it("offers Retry and Close when the first overview fails", async () => {
+    setLocation(`${WORKSPACE}?rev=HEAD`);
+    const { client, view } = harness();
+    view.mockRejectedValueOnce(new Error("backend unavailable"));
+    render(<App createClient={() => client} />);
+
+    const user = userEvent.setup();
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(screen.getByText("backend unavailable")).toBeInTheDocument();
+    await user.click(retry);
+
+    expect(await screen.findByText("README.md")).toBeInTheDocument();
+  });
+
+  it("closes to the root page and replaces the route", async () => {
+    setLocation(`${WORKSPACE}?rev=HEAD`);
+    const { client, view } = harness();
+    view.mockRejectedValue(new Error("no daemon"));
+    render(<App createClient={() => client} />);
+
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Close repository" }));
+
+    expect(window.location.pathname).toBe("/");
+    expect(screen.getByText("No repository open")).toBeInTheDocument();
+  });
+});
+
+describe("tab layout", () => {
+  it("keeps the original pane order and the compact footer", async () => {
+    setLocation(`${WORKSPACE}?rev=HEAD`);
+    const { client, view } = harness();
+    view.mockResolvedValue(workingView({ changes: tracked }));
+    render(<App createClient={() => client} />);
+
+    const files = await screen.findByRole("complementary", { name: "File tree" });
+    const viewer = screen.getByRole("region", { name: "Repository content" });
+    const changes = screen.getByRole("complementary", { name: "Changed files" });
+    const historyList = screen.getByRole("complementary", { name: "Commit history" });
+    const panes = [files, viewer, changes, historyList];
+
+    expect(panes.every((pane) => pane.parentElement === files.parentElement)).toBe(true);
+    for (let index = 1; index < panes.length; index++) {
+      expect(panes[index - 1].compareDocumentPosition(panes[index])).toBe(
+        Node.DOCUMENT_POSITION_FOLLOWING,
+      );
+    }
+
+    expect(screen.getByTitle("/tmp/gitto")).toHaveClass("repo-path");
+    expect(screen.getByText("HEAD · main · aaaaaaaa")).toHaveClass("repo-revision");
+    expect(screen.getByText("Gitto")).toBeInTheDocument();
+    expect(screen.getByText("v0.2.1")).toBeInTheDocument();
+    expect(
+      screen.getByRole("complementary", { name: "File tree" }).querySelectorAll(".tree-row"),
+    ).toHaveLength(rootNodes.length);
+  });
+});
+
+describe("browsing", () => {
+  it("opens a worktree file from Files, expanding its parent and revealing the Viewer", async () => {
+    setLocation(`${WORKSPACE}?rev=HEAD`);
+    const { client, tree, file } = harness();
+    render(<App createClient={() => client} />);
+
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "src" }));
+    await waitFor(() =>
+      expect(tree).toHaveBeenCalledWith(expect.objectContaining({ dir: "src" }), expect.anything()),
+    );
+
+    const scrollIntoView = vi.fn();
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      configurable: true,
+      value: scrollIntoView,
+    });
+
+    await user.click(await screen.findByRole("button", { name: "main.ts" }));
+
+    const params = new URLSearchParams(window.location.search);
+    expect(params.get("view")).toBe("file");
+    expect(params.get("path")).toBe("src/main.ts");
+    expect(params.get("compare")).toBe("worktree");
+    await waitFor(() =>
+      expect(file).toHaveBeenCalledWith(
+        expect.objectContaining({ path: "src/main.ts", compare: "worktree", working: true }),
+        expect.anything(),
+      ),
+    );
+    expect(await screen.findByRole("heading", { name: "src/main.ts" })).toBeInTheDocument();
+    expect(screen.queryByText("HEAD → disk")).not.toBeInTheDocument();
+    expect(scrollIntoView).toHaveBeenCalled();
+  });
+
+  it("keeps the rename and the old side when a diff line opens the file", async () => {
+    setLocation(
+      `${WORKSPACE}?rev=commit:${OTHER}&view=diff&path=src/new.ts&oldPath=src/old.ts` +
+        "&compare=committed",
+    );
+    const { client, view, file } = harness();
+    view.mockResolvedValue(fixedView());
+    render(<App createClient={() => client} />);
+
+    await userEvent.setup().click(await screen.findByRole("row", { name: "Deleted line 2" }));
+
+    await waitFor(() => {
+      const params = new URLSearchParams(window.location.search);
+      expect(params.get("view")).toBe("file");
+      expect(params.get("path")).toBe("src/new.ts");
+      expect(params.get("oldPath")).toBe("src/old.ts");
+      expect(params.get("side")).toBe("old");
+      expect(params.get("line")).toBe("2");
+      expect(params.get("compare")).toBe("committed");
+    });
+    expect(file).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: "src/new.ts",
+        oldPath: "src/old.ts",
+        side: "old",
+        compare: "committed",
+        working: false,
+        oid: OTHER,
+      }),
+      expect.anything(),
+    );
+  });
+
+  it("restores the URL selection on popstate", async () => {
+    setLocation(`${WORKSPACE}?view=file&path=README.md&compare=worktree`);
+    const { client } = harness();
+    render(<App createClient={() => client} />);
+
+    expect(await screen.findByRole("heading", { name: "README.md" })).toBeInTheDocument();
+
+    setLocation(`${WORKSPACE}`);
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+
+    expect(await screen.findByText("Open a file")).toBeInTheDocument();
+  });
+
+  it("restores the file when popstate crosses from worktree to fixed history", async () => {
+    setLocation(`${WORKSPACE}?view=file&path=README.md&compare=worktree`);
+    const { client, view, file } = harness();
+    view.mockImplementation(async ({ kind }) => (kind === "commit" ? fixedView() : workingView()));
+    render(<App createClient={() => client} />);
+    expect(await screen.findByRole("heading", { name: "README.md" })).toBeInTheDocument();
+
+    setLocation(
+      `${WORKSPACE}?rev=commit:${OTHER}&view=file&path=src%2Fmain.ts&compare=committed&line=2`,
+    );
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    expect(await screen.findByRole("heading", { name: "src/main.ts" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "main.ts" })).toBeInTheDocument();
+    expect(file).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: "src/main.ts", oid: OTHER, working: false }),
+      expect.anything(),
+    );
+    expect(new URLSearchParams(window.location.search).get("line")).toBe("2");
+  });
+
+  it("carries the old path from a rename in the whole commit diff", async () => {
+    setLocation(`${WORKSPACE}?rev=commit:${OTHER}&view=diff&compare=committed`);
+    const { client, view, file } = harness();
+    view.mockResolvedValue(fixedView());
+    render(<App createClient={() => client} />);
+    await userEvent.setup().click(await screen.findByRole("row", { name: "Deleted line 2" }));
+
+    await waitFor(() => {
+      expect(file).toHaveBeenCalledWith(
+        expect.objectContaining({ path: "src/new.ts", oldPath: "src/old.ts", side: "old" }),
+        expect.anything(),
+      );
+    });
+    expect(new URLSearchParams(window.location.search).get("oldPath")).toBe("src/old.ts");
+  });
+});
+
+describe("revision selection", () => {
+  it("freezes the history origin and shows the whole commit diff", async () => {
+    setLocation(`${WORKSPACE}?rev=HEAD`);
+    const { client, view, diff } = harness();
+    view.mockImplementation(async (query) =>
+      query.kind === "commit"
+        ? fixedView({
+            changes: [{ path: "src/main.ts", kind: "modified", comparison: "committed" }],
+          })
+        : workingView(),
+    );
+    render(<App createClient={() => client} />);
+
+    await userEvent.setup().click(await screen.findByRole("button", { name: /Fix the bug/ }));
+
+    await waitFor(() => {
+      const params = new URLSearchParams(window.location.search);
+      expect(params.get("rev")).toBe(`commit:${OTHER}`);
+      expect(params.get("history")).toBe(HEAD);
+      expect(params.get("view")).toBe("diff");
+      expect(params.get("compare")).toBe("committed");
+      expect(params.has("path")).toBe(false);
+    });
+    expect(diff).toHaveBeenCalledWith(
+      expect.objectContaining({
+        compare: "committed",
+        path: undefined,
+        working: false,
+        oid: OTHER,
+      }),
+      expect.anything(),
+    );
+    expect(await screen.findByText("1 file")).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: `${OTHER.slice(0, 8)} changes` }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Commit")).toBeInTheDocument();
+  });
+
+  it("returns to HEAD, resets the history base and clears the fixed view", async () => {
+    setLocation(`${WORKSPACE}?rev=commit:${OTHER}&history=${OTHER}&view=diff&compare=committed`);
+    const { client, view } = harness();
+    view.mockImplementation(async (query) =>
+      query.kind === "commit" ? fixedView() : workingView(),
+    );
+    render(<App createClient={() => client} />);
+
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Back to HEAD" }));
+
+    await waitFor(() => {
+      const params = new URLSearchParams(window.location.search);
+      expect(params.get("rev")).toBe("HEAD");
+      expect(params.get("history")).toBe("HEAD");
+      expect(params.has("view")).toBe(false);
+      expect(params.has("compare")).toBe(false);
+    });
+    expect(await screen.findByText("Open a file")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Back to HEAD" })).not.toBeInTheDocument();
+  });
+
+  it("replaces an expression with its commit without pushing a history entry", async () => {
+    setLocation(`${WORKSPACE}?rev=release&view=file&path=README.md&compare=worktree`);
+    const { client, view, file } = harness();
+    view.mockResolvedValue(fixedView());
+    const push = vi.spyOn(window.history, "pushState");
+    render(<App createClient={() => client} />);
+
+    await waitFor(() => {
+      const params = new URLSearchParams(window.location.search);
+      expect(params.get("rev")).toBe(`commit:${OTHER}`);
+      expect(params.get("compare")).toBe("committed");
+    });
+    expect(push).not.toHaveBeenCalled();
+    expect(file).toHaveBeenCalledWith(
+      expect.objectContaining({ compare: "committed", path: "README.md", working: false }),
+      expect.anything(),
+    );
+    expect(await screen.findByRole("heading", { name: "README.md" })).toBeInTheDocument();
+  });
+});
+
+describe("refresh and connection", () => {
+  it("reloads the overview when a read reports a stale generation", async () => {
+    setLocation(`${WORKSPACE}?view=file&path=README.md&compare=worktree`);
+    const { client, view, file } = harness();
+    let attempt = 0;
+    view.mockImplementation(async () => workingView({ generation: `srv/${++attempt}` }));
+    file
+      .mockRejectedValueOnce(new ApiError(409, "stale"))
+      .mockImplementation(async ({ path }) => fileContent(path));
+    render(<App createClient={() => client} />);
+
+    expect(await screen.findByRole("heading", { name: "README.md" })).toBeInTheDocument();
+    expect(view).toHaveBeenCalledTimes(2);
+    expect(file).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores a slow response for a selection that is no longer current", async () => {
+    setLocation(`${WORKSPACE}`);
+    const { client, file } = harness();
+    const slow = deferred<FileContent>();
+    file
+      .mockImplementationOnce(async () => slow.promise)
+      .mockImplementation(async ({ path }) => fileContent(path));
+    render(<App createClient={() => client} />);
+
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "README.md" }));
+    await user.click(screen.getByRole("button", { name: "NOTES.md" }));
+    slow.resolve(fileContent("README.md", "STALE CONTENT"));
+
+    expect(await screen.findByRole("heading", { name: "NOTES.md" })).toBeInTheDocument();
+    expect(screen.queryByText(/STALE CONTENT/)).not.toBeInTheDocument();
+  });
+
+  it("keeps the last successful view and shows a refresh failure inline", async () => {
+    setLocation(`${WORKSPACE}?view=file&path=README.md&compare=worktree`);
+    const { client, file } = harness();
+    render(<App createClient={() => client} />);
+
+    expect(await screen.findByRole("heading", { name: "README.md" })).toBeInTheDocument();
+
+    file.mockRejectedValue(new Error("refresh failed"));
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("refresh failed");
+    expect(screen.getByRole("heading", { name: "README.md" })).toBeInTheDocument();
+  });
+
+  it("shows reconnecting and refreshes when the stream reopens or reports a generation", async () => {
+    setLocation(`${WORKSPACE}`);
+    const { client, view } = harness();
+    const source = new FakeSource();
+    render(
+      <App createClient={() => client} createSource={() => source as unknown as EventSource} />,
+    );
+
+    expect(await screen.findByRole("button", { name: "README.md" })).toBeInTheDocument();
+    const initialViews = view.mock.calls.length;
+
+    act(() => source.onerror?.());
+    expect(screen.getByRole("status")).toHaveTextContent("Connection lost");
+
+    act(() => source.onopen?.());
+    expect(screen.queryByText(/Connection lost/)).not.toBeInTheDocument();
+    await waitFor(() => expect(view.mock.calls.length).toBeGreaterThan(initialViews));
+
+    const afterOpen = view.mock.calls.length;
+    act(() =>
+      source.onmessage?.(
+        new MessageEvent("message", { data: JSON.stringify({ generation: "srv/9" }) }),
+      ),
+    );
+    await waitFor(() => expect(view.mock.calls.length).toBeGreaterThan(afterOpen));
+  });
+});
+
+describe("browse selections", () => {
+  it("opens a conflicted change as the versioned file view", async () => {
+    setLocation(`${WORKSPACE}`);
+    const { client, view } = harness();
+    view.mockResolvedValue(
+      workingView({
+        changes: [{ path: "src/main.ts", kind: "conflicted", comparison: "conflict" }],
+      }),
+    );
+    render(<App createClient={() => client} />);
+
+    const changes = await screen.findByRole("complementary", { name: "Changed files" });
+    await userEvent.setup().click(within(changes).getByRole("button", { name: /src\/main\.ts/ }));
+
+    await waitFor(() => {
+      const params = new URLSearchParams(window.location.search);
+      expect(params.get("view")).toBe("file");
+      expect(params.get("compare")).toBe("conflict");
+      expect(params.get("path")).toBe("src/main.ts");
+    });
+  });
+});

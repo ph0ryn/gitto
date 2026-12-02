@@ -1,69 +1,72 @@
-# Development
+# 開発手順
 
 ## 開発環境
 
-Nix Flake で開発環境・ビルド・検証を管理する。リポジトリのルートで以下を実行して開発シェルに入る。
+次のツールを用意する。Nix を使う場合は `nix develop` で揃う。
+
+- Git CLI
+- Go 1.25 以降
+- Node.js（CI では 24）
+- pnpm（バージョンは `web/package.json` の `packageManager` を参照）
+
+## ビルドとテスト
+
+リポジトリのルートから実行する。`web/embed.go` が `web/dist` を埋め込むため、Go のテストやビルドの前に Web UI をビルドする。
 
 ```sh
-nix develop
+pnpm --dir web install --frozen-lockfile
+pnpm --dir web check
+pnpm --dir web test --run
+pnpm --dir web build
+go test -race ./...
 ```
 
-- フロントエンドのパッケージ管理には pnpm、ツールチェーンには Vite+ の `vp` を使う。Prettier は使わない。
-- `flake.lock`、`Cargo.lock`、`frontend/pnpm-lock.yaml` はコミットする。
-
-## ビルドと検証コマンド
-
-### Rust（リポジトリルートで実行）
+フロントエンドの開発サーバーを単体で起動する場合は次を実行する。
 
 ```sh
-cargo build
-cargo test
-cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
+pnpm --dir web dev
 ```
 
-### Frontend（`frontend/` で実行）
-
-```sh
-pnpm install --frozen-lockfile
-pnpm run build
-pnpm run test
-pnpm run check
-pnpm run format:check
-```
-
-`package.json` の各スクリプトは `vp`（`vp test`, `vp check`, `vp fmt --check`, `vp build`）を呼び出す。
-
-### 全体検証とパッケージビルド（リポジトリルートで実行）
+Nix 環境では flake のチェックも実行できる。
 
 ```sh
 nix flake check
-nix build
 ```
 
-## フロントエンド HMR を使った開発
+## ブラウザ E2E テスト
 
-HMR では Vite 開発サーバーが `/r/<ID>/api` を `http://127.0.0.1:47319` へプロキシするため、デーモンは既定ポート `47319` で動かす。
+`e2e/` は Playwright Core を使い、システムにインストール済みの Chrome または Chromium で実バイナリを検証する。ブラウザのダウンロードは行わず、ローカルのループバック以外の通信は遮断される。合格基準は [検証基準](verification.md) を参照。
 
-1. 起動中の共有デーモンがあれば停止する（ユーザーごとにデーモンは 1 つ）。
+### セットアップ
 
-   ```sh
-   cargo run -- --kill
-   ```
+```sh
+pnpm --dir e2e install --frozen-lockfile
+```
 
-2. バックエンドをフォアグラウンドで起動する（`--server` は内部オプションで、制御用の private Unix socket も同じプロセスが開く）。
+### オフラインのヘルパーテスト
 
-   ```sh
-   cargo run -- --server
-   ```
+ビルド済みバイナリやブラウザを使わずに、テスト用フィクスチャや CLI 契約のヘルパーを検証する。
 
-3. 別ターミナルでリポジトリを登録し、Vite 開発サーバーを起動する。登録は起動中のデーモンへ private socket 経由で行われる。
+```sh
+pnpm --dir e2e test
+```
 
-   ```sh
-   cargo run -- . --no-open
-   cd frontend && pnpm run dev
-   ```
+### 実ブラウザでの実行
 
-4. 表示された URL のポートを `47319` から `5173` に変えてブラウザーで開く（`http://127.0.0.1:5173/r/<ID>/`）。
+Web UI を埋め込んだバイナリをビルドし、`GITTO_BIN` に指定して実行する。
 
-- デーモンの登録一覧・ログ・Unix socket は、OS がユーザーごとに用意するランタイム名前空間（`gitto-<uid>/`）に置かれる。ルートは macOS では confstr(3) のユーザー別一時ディレクトリ、Linux では `/tmp` を使う。呼び出し元の `TMPDIR` や `XDG_RUNTIME_DIR` によって接続先は変わらない。`--kill` はこの private socket を介して単一のデーモンを停止する。
+```sh
+pnpm --dir web build
+go build -o /tmp/gitto-e2e ./cmd/gitto
+GITTO_BIN=/tmp/gitto-e2e pnpm --dir e2e test:e2e
+```
+
+標準パスで Chrome / Chromium が見つからない場合は `GITTO_CHROME` で実行ファイルを明示する。
+
+```sh
+GITTO_BIN=/tmp/gitto-e2e \
+GITTO_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+pnpm --dir e2e test:e2e
+```
+
+実行時は空きポート（`GITTO_TEST_PORT`）と一時データディレクトリ（`GITTO_DATA_DIR`）を分離して使うため、普段利用している `gitto` デーモンやデータには影響しない。失敗時はスクリーンショットと実行ディレクトリのパスが出力される。

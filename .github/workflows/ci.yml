@@ -1,91 +1,44 @@
 name: CI
 
 on:
-  pull_request:
   push:
     branches: [main]
+  pull_request:
+  workflow_call:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
-defaults:
-  run:
-    shell: bash
-
 jobs:
-  frontend:
-    name: Frontend checks
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@v7
         with:
-          node-version: "24"
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+          node-version: 24
+      - uses: pnpm/action-setup@v6
         with:
-          package_json_file: frontend/package.json
-
-      - name: Install dependencies
-        working-directory: frontend
-        run: pnpm install --frozen-lockfile
-
-      - name: Check
-        working-directory: frontend
-        run: pnpm run check
-
-      - name: Test
-        working-directory: frontend
-        run: pnpm run test
-
-      - name: Build
-        working-directory: frontend
-        run: pnpm run build
-
-      - name: Upload frontend assets
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          package_json_file: web/package.json
+      - uses: actions/setup-go@v7
         with:
-          name: frontend-dist
-          path: frontend/dist
-          if-no-files-found: error
-
-  rust:
-    name: Rust checks
-    needs: frontend
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      RUSTUP_TOOLCHAIN: "1.99.0"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Rust
+          go-version-file: go.mod
+      - run: pnpm --dir web install --frozen-lockfile
+      - run: pnpm --dir web check
+      - run: pnpm --dir web test --run
+      - run: pnpm --dir web build
+      - run: go test -race ./...
+      - name: Browser E2E
+        if: runner.os == 'Linux'
         run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
-
-      - name: Download frontend assets
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: frontend-dist
-          path: frontend/dist
-
-      - name: cargo fmt
-        run: cargo fmt --all -- --check
-
-      - name: cargo clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: cargo test
-        run: cargo test --locked
+          pnpm --dir e2e install --frozen-lockfile
+          pnpm --dir e2e test
+          go build -o "$RUNNER_TEMP/gitto" ./cmd/gitto
+          GITTO_BIN="$RUNNER_TEMP/gitto" pnpm --dir e2e test:e2e

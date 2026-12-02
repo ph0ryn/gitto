@@ -1,105 +1,111 @@
 {
-  description = "A read-only local Git browser";
+  description = "Local read-only Git viewer";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
   outputs =
-    {
-      self,
-      nixpkgs,
-    }:
+    { self, nixpkgs }:
     let
-      version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
-
-      systems = [
-        "x86_64-linux"
-        "aarch64-linux"
+      forAllSystems = nixpkgs.lib.genAttrs [
         "aarch64-darwin"
+        "aarch64-linux"
+        "x86_64-linux"
       ];
-      forEachSystem = nixpkgs.lib.genAttrs systems;
-      mkPackages =
-        pkgs:
+    in
+    {
+      packages = forAllSystems (
+        system:
         let
-          frontend = import ./nix/frontend.nix {
-            inherit pkgs version;
+          pkgs = nixpkgs.legacyPackages.${system};
+          version = (builtins.fromJSON (builtins.readFile ./web/package.json)).version;
+          frontend = pkgs.stdenvNoCC.mkDerivation {
+            pname = "gitto-frontend";
+            inherit version;
+            src = ./web;
+            pnpmDeps = pkgs.fetchPnpmDeps {
+              pname = "gitto-frontend";
+              src = ./web;
+              fetcherVersion = 5;
+              hash = "sha256-EhHENTwtrxqkKiJfUY1JZEU3Trt2emtATWm8tOhCZkA=";
+            };
+            nativeBuildInputs = with pkgs; [
+              nodejs
+              pnpm
+              pnpmConfigHook
+            ];
+            buildPhase = "pnpm build";
+            installPhase = "cp -r dist $out";
           };
-          gitto = import ./nix/package.nix {
-            inherit pkgs frontend version;
+          gitto = pkgs.buildGoModule {
+            pname = "gitto";
+            inherit version;
+            src = self;
+            vendorHash = "sha256-K8UhSbtLVIoVPsl2q46J0JbyOEUm41BUmvQqt9OrnhE=";
+            subPackages = [ "cmd/gitto" ];
+            postConfigure = "cp -r ${frontend} web/dist";
+            doCheck = false;
+            passthru = { inherit frontend; };
+            meta.mainProgram = "gitto";
           };
         in
         {
-          inherit frontend gitto;
+          inherit gitto;
           default = gitto;
-        };
-    in
-    {
-      overlays.default = final: _prev: {
-        gitto = (mkPackages final).gitto;
-      };
+        }
+      );
 
-      packages = forEachSystem (system: mkPackages (import nixpkgs { inherit system; }));
-
-      apps = forEachSystem (
+      apps = forAllSystems (
         system:
         let
+          gitto = {
+            type = "app";
+            program = "${self.packages.${system}.gitto}/bin/gitto";
+            meta.description = "Browse a local Git repository";
+          };
+        in
+        {
+          inherit gitto;
+          default = gitto;
+        }
+      );
+
+      checks = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
           gitto = self.packages.${system}.gitto;
         in
         {
-          default = {
-            meta = {
-              description = "A read-only local Git browser";
-              mainProgram = "gitto";
-            };
-            type = "app";
-            program = "${gitto}/bin/gitto";
+          go = gitto.overrideAttrs {
+            doCheck = true;
+            nativeCheckInputs = [ pkgs.git ];
+            __darwinAllowLocalNetworking = true;
+            checkPhase = "go test -race ./...";
+          };
+          web = gitto.frontend.overrideAttrs {
+            doCheck = true;
+            checkPhase = ''
+              pnpm check
+              pnpm test --run
+            '';
           };
         }
       );
 
-      devShells = forEachSystem (
+      devShells = forAllSystems (
         system:
         let
-          pkgs = import nixpkgs {
-            inherit system;
-          };
+          pkgs = nixpkgs.legacyPackages.${system};
         in
         {
           default = pkgs.mkShell {
-            packages = [
-              pkgs.cargo
-              pkgs.clippy
-              pkgs.git
-              pkgs.nixfmt
-              pkgs.nodejs_24
-              pkgs.pnpm
-              pkgs.rustc
-              pkgs.rustfmt
+            packages = with pkgs; [
+              git
+              go
+              nodejs
+              pnpm
             ];
           };
-        }
-      );
-
-      checks = forEachSystem (
-        system:
-        let
-          pkgs = import nixpkgs {
-            inherit system;
-            overlays = [ self.overlays.default ];
-          };
-          frontend = self.packages.${system}.frontend;
-          gitto = self.packages.${system}.gitto;
-          checks = import ./nix/checks.nix {
-            inherit
-              pkgs
-              frontend
-              gitto
-              version
-              ;
-          };
-        in
-        checks
-        // {
-          overlay-gitto = pkgs.gitto;
         }
       );
     };
