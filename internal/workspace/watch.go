@@ -430,7 +430,12 @@ func (m *Monitor) rewatchLocked(t *targetState, errs map[string]error) {
 func (m *Monitor) attributeLocked(batch map[string]fsnotify.Op) map[string]*targetState {
 	affected := make(map[string]*targetState, len(m.targets))
 	for _, t := range m.targets {
-		for path := range batch {
+		for path, op := range batch {
+			// Reading the index can emit Chmod (e.g. an access-time update
+			// on macOS). Its contents can only change with a write or replacement.
+			if op == fsnotify.Chmod && path == filepath.Join(t.spec.GitDir, "index") {
+				continue
+			}
 			if t.watches(path) {
 				affected[t.key] = t
 				break

@@ -52,6 +52,30 @@ func TestMonitorSubscribeAtomicSave(t *testing.T) {
 	}
 }
 
+func TestMonitorIndexMetadataDoesNotTriggerRefresh(t *testing.T) {
+	repo := newWorktreeFixture(t)
+	writeFile(t, filepath.Join(repo.root, "notes.txt"), "staged content")
+	m := newTestMonitor(t)
+	target := repo.target()
+	updates, cancel, err := m.Subscribe(target)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer cancel()
+
+	// Some backends report access-time changes from reading the index as Chmod.
+	m.record(fsnotify.Event{Name: filepath.Join(repo.gitDir, "index"), Op: fsnotify.Chmod})
+	select {
+	case update := <-updates:
+		t.Fatalf("index metadata triggered an update: %+v", update)
+	case <-time.After(4 * coalesceQuiet):
+	}
+
+	// An actual index update must still reach the subscriber.
+	git(t, repo.root, "add", "notes.txt")
+	waitGeneration(t, updates, 1)
+}
+
 func TestMonitorWatchesRecursiveAndMovedDirectories(t *testing.T) {
 	repo := newWorktreeFixture(t)
 	existing := filepath.Join(repo.root, "existing", "nested")
