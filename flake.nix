@@ -14,7 +14,7 @@
       mkGitto =
         pkgs:
         let
-          version = "1.0.0";
+          version = "1.0.1";
           frontend = pkgs.stdenvNoCC.mkDerivation {
             pname = "gitto-frontend";
             inherit version;
