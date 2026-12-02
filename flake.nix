@@ -17,7 +17,7 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          version = "0.2.1";
+          version = "1.0.0";
           frontend = pkgs.stdenvNoCC.mkDerivation {
             pname = "gitto-frontend";
             inherit version;
