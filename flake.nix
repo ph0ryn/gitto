@@ -11,12 +11,9 @@
         "aarch64-linux"
         "x86_64-linux"
       ];
-    in
-    {
-      packages = forAllSystems (
-        system:
+      mkGitto =
+        pkgs:
         let
-          pkgs = nixpkgs.legacyPackages.${system};
           version = "1.0.0";
           frontend = pkgs.stdenvNoCC.mkDerivation {
             pname = "gitto-frontend";
@@ -52,6 +49,18 @@
             passthru = { inherit frontend; };
             meta.mainProgram = "gitto";
           };
+        in
+        gitto;
+    in
+    {
+      overlays.default = final: _prev: {
+        gitto = mkGitto final;
+      };
+
+      packages = forAllSystems (
+        system:
+        let
+          gitto = mkGitto nixpkgs.legacyPackages.${system};
         in
         {
           inherit gitto;
