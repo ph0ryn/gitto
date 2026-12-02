@@ -142,6 +142,7 @@ type Snapshot = {
 
 type HistoryState = {
   readonly commits: readonly HistoryCommit[];
+  readonly total?: number;
   readonly hasMore: boolean;
   readonly loading: boolean;
 };
@@ -309,6 +310,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
         if (!active) return;
         setHistory({
           commits: payload.commits ?? [],
+          total: payload.total,
           hasMore: payload.hasMore === true,
           loading: false,
         });
@@ -493,6 +495,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
         if (historyOidRef.current !== oid) return;
         setHistory((current) => ({
           commits: [...current.commits, ...(payload.commits ?? [])],
+          total: payload.total,
           hasMore: payload.hasMore === true,
           loading: false,
         }));
@@ -615,6 +618,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
           />
           <HistoryPane
             commits={history.commits}
+            total={history.total}
             selectedOID={
               navigation.revision.kind === "commit" ? navigation.revision.oid : undefined
             }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -164,6 +165,25 @@ func (r Repository) History(ctx context.Context, oid string, offset, limit int) 
 		return nil, fmt.Errorf("gitread: history of %s: %w", oid, err)
 	}
 	return parseHistory(out)
+}
+
+// HistoryCount counts commits reachable from a full commit OID, or zero for an unborn HEAD.
+func (r Repository) HistoryCount(ctx context.Context, oid string) (int, error) {
+	if oid == "" {
+		return 0, nil
+	}
+	if !fullOID(oid) {
+		return 0, fmt.Errorf("gitread: history count: %q is not a full object ID", oid)
+	}
+	out, err := r.Run(ctx, "rev-list", "--count", oid)
+	if err != nil {
+		return 0, fmt.Errorf("gitread: history count of %s: %w", oid, err)
+	}
+	total, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil || total < 0 {
+		return 0, fmt.Errorf("gitread: invalid history count %q for %s", out, oid)
+	}
+	return total, nil
 }
 
 // historyFields is the number of NUL-delimited fields each commit contributes:

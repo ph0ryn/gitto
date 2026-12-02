@@ -112,7 +112,7 @@ function harness() {
   tree.mockImplementation(async ({ dir }) => ({
     nodes: dir === "" ? rootNodes : dir === "src" ? srcNodes : [],
   }));
-  history.mockImplementation(async () => ({ commits: [commit], hasMore: false }));
+  history.mockImplementation(async () => ({ commits: [commit], hasMore: false, total: 1 }));
   file.mockImplementation(async ({ path }) => fileContent(path));
   diff.mockImplementation(async () => ({ files: renameDiff().files }));
   search.mockImplementation(async () => ({ files: [], truncated: false }));
@@ -341,7 +341,8 @@ describe("browsing", () => {
 describe("revision selection", () => {
   it("freezes the history origin and shows the whole commit diff", async () => {
     setLocation(`${WORKSPACE}?rev=HEAD`);
-    const { client, view, diff } = harness();
+    const { client, view, history, diff } = harness();
+    history.mockResolvedValue({ commits: [commit], hasMore: true, total: 72 });
     view.mockImplementation(async (query) =>
       query.kind === "commit"
         ? fixedView({
@@ -351,6 +352,8 @@ describe("revision selection", () => {
     );
     render(<App createClient={() => client} />);
 
+    const commitsHeading = await screen.findByRole("complementary", { name: "Commit history" });
+    expect(await within(commitsHeading).findByText("72")).toBeInTheDocument();
     await userEvent.setup().click(await screen.findByRole("button", { name: /Fix the bug/ }));
 
     await waitFor(() => {
@@ -375,6 +378,7 @@ describe("revision selection", () => {
       screen.getByRole("heading", { name: `${OTHER.slice(0, 8)} changes` }),
     ).toBeInTheDocument();
     expect(screen.getByText("Commit")).toBeInTheDocument();
+    expect(within(commitsHeading).getByText("72")).toBeInTheDocument();
   });
 
   it("returns to HEAD, resets the history base and clears the fixed view", async () => {

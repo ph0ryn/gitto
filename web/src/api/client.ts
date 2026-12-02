@@ -70,6 +70,7 @@ export type TreePayload = {
 export type HistoryPayload = {
   readonly commits: readonly HistoryCommit[];
   readonly hasMore: boolean;
+  readonly total: number;
 };
 
 /** One line of a whole file that the Viewer gutter marks. */

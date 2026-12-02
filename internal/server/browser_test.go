@@ -103,6 +103,53 @@ func TestBrowserViewTreeAndStaleGeneration(t *testing.T) {
 	if page.Body.String() != "<title>gitto</title>" {
 		t.Fatalf("unexpected app shell: %s", page.Body.String())
 	}
+
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = root
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	commit := func() {
+		t.Helper()
+		git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgSign=false",
+			"commit", "--allow-empty", "-qm", "Commit")
+	}
+	commit()
+	first := git("rev-parse", "HEAD")
+	for range 50 {
+		commit()
+	}
+	head := git("rev-parse", "HEAD")
+
+	for _, tc := range []struct {
+		query   string
+		total   int
+		rows    int
+		hasMore bool
+	}{
+		{"oid=", 0, 0, false},
+		{"oid=" + first, 1, 1, false},
+		{"oid=" + head, 51, 50, true},
+		{"oid=" + head + "&offset=50", 51, 1, false},
+	} {
+		res := get(base+"/history?"+tc.query, http.StatusOK)
+		var history struct {
+			Total   *int
+			Commits []json.RawMessage
+			HasMore bool
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &history); err != nil {
+			t.Fatal(err)
+		}
+		if history.Total == nil || *history.Total != tc.total || len(history.Commits) != tc.rows || history.HasMore != tc.hasMore {
+			t.Errorf("history for %s = %s, want total %d, %d rows, hasMore %t", tc.query, res.Body.String(), tc.total, tc.rows, tc.hasMore)
+		}
+	}
 }
 
 func TestBrowserRejectsForeignOrigins(t *testing.T) {

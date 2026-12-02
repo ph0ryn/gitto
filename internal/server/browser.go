@@ -252,7 +252,8 @@ func (b *browser) history(w http.ResponseWriter, r *http.Request, state *viewRep
 		offset = value
 	}
 	const pageSize = 50
-	commits, err := state.repo.History(r.Context(), q.Get("oid"), offset, pageSize+1)
+	oid := q.Get("oid")
+	commits, err := state.repo.History(r.Context(), oid, offset, pageSize+1)
 	if err != nil {
 		b.readError(w, err)
 		return
@@ -261,10 +262,19 @@ func (b *browser) history(w http.ResponseWriter, r *http.Request, state *viewRep
 	if hasMore {
 		commits = commits[:pageSize]
 	}
+	total := len(commits)
+	if offset != 0 || hasMore {
+		total, err = state.repo.HistoryCount(r.Context(), oid)
+		if err != nil {
+			b.readError(w, err)
+			return
+		}
+	}
 	writeJSON(w, struct {
 		Commits []gitread.Commit `json:"commits"`
 		HasMore bool             `json:"hasMore"`
-	}{append([]gitread.Commit{}, commits...), hasMore})
+		Total   int              `json:"total"`
+	}{append([]gitread.Commit{}, commits...), hasMore, total})
 }
 
 func (b *browser) search(w http.ResponseWriter, r *http.Request, state *viewRepository) {

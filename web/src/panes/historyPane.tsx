@@ -16,6 +16,7 @@ export type HistoryCommit = {
 
 export type HistoryPaneProps = {
   commits: readonly HistoryCommit[];
+  total?: number;
   selectedOID?: string;
   canReturnToHead: boolean;
   hasMore: boolean;
@@ -33,6 +34,7 @@ function commitDate(value: string): { text: string; dateTime?: string } {
 
 export function HistoryPane({
   commits,
+  total,
   selectedOID,
   canReturnToHead,
   hasMore,
@@ -50,6 +52,7 @@ export function HistoryPane({
             Back to HEAD
           </button>
         ) : null}
+        {total === undefined ? null : <span>{total}</span>}
       </div>
       <div className="pane-scroll history-content">
         {commits.length === 0 ? (
