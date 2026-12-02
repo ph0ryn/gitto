@@ -246,6 +246,11 @@ func TestReadWorktreeFileRejectsIntermediateSymlink(t *testing.T) {
 func TestReadWorktreeFileAtomicSave(t *testing.T) {
 	root := t.TempDir()
 	repo := Repository{Root: root}
+	files, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatalf("open worktree root: %v", err)
+	}
+	defer files.Close()
 	target := filepath.Join(root, "target.txt")
 	if err := os.WriteFile(target, []byte("v1"), 0o644); err != nil {
 		t.Fatalf("write %s: %v", target, err)
@@ -254,6 +259,15 @@ func TestReadWorktreeFileAtomicSave(t *testing.T) {
 	stop := make(chan struct{})
 	failures := make(chan error, 4)
 	var readers sync.WaitGroup
+	defer func() {
+		close(stop)
+		readers.Wait()
+		select {
+		case err := <-failures:
+			t.Error(err)
+		default:
+		}
+	}()
 	for i := 0; i < 4; i++ {
 		readers.Add(1)
 		go func() {
@@ -282,21 +296,15 @@ func TestReadWorktreeFileAtomicSave(t *testing.T) {
 		if i%2 == 0 {
 			content = "v1"
 		}
-		temporary := filepath.Join(root, fmt.Sprintf(".save-%d", i))
-		if err := os.WriteFile(temporary, []byte(content), 0o644); err != nil {
+		temporary := fmt.Sprintf(".save-%d", i)
+		if err := files.WriteFile(temporary, []byte(content), 0o644); err != nil {
 			t.Fatalf("write %s: %v", temporary, err)
 		}
-		if err := os.Rename(temporary, target); err != nil {
+		// On Windows Root.Rename requests POSIX replacement semantics,
+		// allowing the old file to keep serving readers during the save.
+		if err := files.Rename(temporary, "target.txt"); err != nil {
 			t.Fatalf("rename over %s: %v", target, err)
 		}
-	}
-	close(stop)
-	readers.Wait()
-
-	select {
-	case err := <-failures:
-		t.Fatal(err)
-	default:
 	}
 }
 

@@ -220,6 +220,14 @@ func (m *Monitor) run() {
 // record adds the event path and its operations to the pending batch and
 // restarts the coalescing timer.
 func (m *Monitor) record(ev fsnotify.Event) {
+	// Windows reports changes to a directory's last-write time as Write
+	// events on the directory itself. The child events carry the paths
+	// needed for attribution, so a directory-only Write is redundant.
+	if ev.Op == fsnotify.Write {
+		if info, err := os.Lstat(ev.Name); err == nil && info.IsDir() {
+			return
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
@@ -624,7 +632,7 @@ func (m *Monitor) removePathLocked(t *targetState, path string, errs map[string]
 	}
 	delete(m.watched, path)
 	err := m.watcher.Remove(path)
-	if err == nil || errors.Is(err, fsnotify.ErrNonExistentWatch) || errors.Is(err, fsnotify.ErrClosed) {
+	if err == nil || errors.Is(err, fs.ErrNotExist) || errors.Is(err, fsnotify.ErrNonExistentWatch) || errors.Is(err, fsnotify.ErrClosed) {
 		return
 	}
 	if errs == nil {

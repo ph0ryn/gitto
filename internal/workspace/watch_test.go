@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -107,10 +108,16 @@ func TestMonitorReregistersReplacedDirectory(t *testing.T) {
 	repo := newWorktreeFixture(t)
 	dir := filepath.Join(repo.root, "dir")
 	file := filepath.Join(dir, "sub", "file.txt")
-	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+	initial := file
+	if runtime.GOOS == "windows" {
+		// Windows prevents renaming a directory while fsnotify holds an
+		// open handle to a descendant. The replacement still has a subtree.
+		initial = filepath.Join(dir, "file.txt")
+	}
+	if err := os.MkdirAll(filepath.Dir(initial), 0o755); err != nil {
 		t.Fatalf("create directory: %v", err)
 	}
-	if err := os.WriteFile(file, []byte("before"), 0o644); err != nil {
+	if err := os.WriteFile(initial, []byte("before"), 0o644); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
 
@@ -190,6 +197,31 @@ func TestMonitorReregistersDirectoryMovedIn(t *testing.T) {
 	if got := waitGeneration(t, updates, settled+1); got < settled+1 {
 		t.Fatalf("generation after write in moved-in directory = %d, want at least %d", got, settled+1)
 	}
+}
+
+func TestMonitorIgnoresDirectoryWriteNotifications(t *testing.T) {
+	repo := newWorktreeFixture(t)
+	m := newTestMonitor(t)
+	target := repo.target()
+	updates, cancel, err := m.Subscribe(target)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer cancel()
+
+	// ReadDirectoryChangesW reports writes to the directory entry when
+	// descendants change, even if the descendants are outside our watch scope.
+	objects := filepath.Join(repo.gitDir, "objects")
+	m.record(fsnotify.Event{Name: objects, Op: fsnotify.Write})
+	m.flush()
+	if got := m.Generation(target); got != 0 {
+		t.Fatalf("generation after directory write = %d, want 0", got)
+	}
+
+	index := filepath.Join(repo.gitDir, "index")
+	m.record(fsnotify.Event{Name: index, Op: fsnotify.Write})
+	m.flush()
+	waitGeneration(t, updates, 1)
 }
 
 func TestMonitorRescanRecoversLostRegistrations(t *testing.T) {

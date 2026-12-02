@@ -150,7 +150,7 @@ func TestDiscoverLinkedWorktree(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run(rev-parse --git-dir): %v", err)
 	}
-	if got := strings.TrimSpace(string(out)); got != repo.GitDir {
+	if got := filepath.Clean(strings.TrimSuffix(string(out), "\n")); got != repo.GitDir {
 		t.Fatalf("Run worked in %q, want the linked worktree git dir %q", got, repo.GitDir)
 	}
 }
@@ -171,7 +171,7 @@ func TestDiscoverSubdirectory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run(rev-parse --show-toplevel): %v", err)
 	}
-	if got := strings.TrimSpace(string(out)); got != fromRoot.Root {
+	if got := filepath.Clean(strings.TrimSuffix(string(out), "\n")); got != fromRoot.Root {
 		t.Fatalf("Run worked in %q, want the repository root %q", got, fromRoot.Root)
 	}
 }
@@ -290,7 +290,7 @@ func TestRunScrubsRepositoryRedirection(t *testing.T) {
 	t.Setenv("GIT_DIR", decoyGitDir)
 
 	// Premise: the system Git is redirected by GIT_DIR.
-	redirected := strings.TrimSpace(gitFixture(t, target, "rev-parse", "--path-format=absolute", "--git-dir"))
+	redirected := filepath.Clean(strings.TrimSuffix(gitFixture(t, target, "rev-parse", "--path-format=absolute", "--git-dir"), "\n"))
 	if redirected != decoyGitDir {
 		t.Fatalf("GIT_DIR did not redirect the system Git: git dir = %q, want %q", redirected, decoyGitDir)
 	}
@@ -306,7 +306,7 @@ func TestRunScrubsRepositoryRedirection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run(rev-parse --git-dir): %v", err)
 	}
-	if got := strings.TrimSpace(string(out)); got != repo.GitDir {
+	if got := filepath.Clean(strings.TrimSuffix(string(out), "\n")); got != repo.GitDir {
 		t.Fatalf("Run git dir = %q, want %q", got, repo.GitDir)
 	}
 }

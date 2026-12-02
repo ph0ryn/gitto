@@ -3,7 +3,6 @@ package gitread
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -265,12 +264,8 @@ func TestPatchBinaryDisablesTextconvAndExternalDiff(t *testing.T) {
 	gitFixture(t, root, "add", "-A")
 	gitFixture(t, root, "commit", "-q", "-m", "base")
 
-	script := filepath.Join(t.TempDir(), "external-diff.sh")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\necho EXTERNAL-DIFF-RAN\n"), 0o755); err != nil {
-		t.Fatalf("write external diff script: %v", err)
-	}
 	gitFixture(t, root, "config", "diff.binary.textconv", "echo TEXTCONV-RAN")
-	gitFixture(t, root, "config", "diff.converted.command", script)
+	gitFixture(t, root, "config", "diff.converted.command", "echo EXTERNAL-DIFF-RAN")
 
 	writeFile(t, root, "data.bin", "\x00\x01changed\x00\n")
 	writeFile(t, root, "note.txt", "changed\n")

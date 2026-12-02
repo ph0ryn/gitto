@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -162,10 +163,15 @@ func TestSearchCommitAndWorktreeDiffer(t *testing.T) {
 
 	writeFile(t, root, "fixed.txt", "fixed old\n")
 	writeFile(t, root, "dir/space name ü.txt", "fixed space\n")
-	writeFile(t, root, "dir/tab\tname.txt", "fixed tab\n")
-	writeFile(t, root, "dir/line\nbreak.txt", "fixed line\n")
 	writeFile(t, root, "dir/-dash.txt", "fixed dash\n")
-	writeFile(t, root, "dir/a:b.txt", "fixed colon\n")
+	wantCommitPaths := []string{"dir/-dash.txt", "dir/space name ü.txt", "fixed.txt"}
+	if runtime.GOOS != "windows" {
+		for _, path := range []string{"dir/tab\tname.txt", "dir/line\nbreak.txt", "dir/a:b.txt"} {
+			writeFile(t, root, path, "fixed unusual name\n")
+			wantCommitPaths = append(wantCommitPaths, path)
+		}
+		slices.Sort(wantCommitPaths)
+	}
 	gitFixture(t, root, "add", "-A")
 	gitFixture(t, root, "commit", "-q", "-m", "first")
 	first := revParse(t, root, "HEAD")
@@ -188,14 +194,6 @@ func TestSearchCommitAndWorktreeDiffer(t *testing.T) {
 		Text:   "fixed old",
 		Ranges: []SearchRange{{Start: 0, End: 5}},
 	}})
-	wantCommitPaths := []string{
-		"dir/-dash.txt",
-		"dir/a:b.txt",
-		"dir/line\nbreak.txt",
-		"dir/space name ü.txt",
-		"dir/tab\tname.txt",
-		"fixed.txt",
-	}
 	if got := searchPaths(old); !reflect.DeepEqual(got, wantCommitPaths) {
 		t.Fatalf("Search(first commit) paths = %v, want %v", got, wantCommitPaths)
 	}
@@ -440,12 +438,12 @@ func TestParseSearchOutput(t *testing.T) {
 			}},
 		},
 		{
-			name:  "commit output keeps only the path",
-			in:    oidA + ":dir/name with space.txt\x001\x00alpha\n",
+			name:  "commit output removes only the object ID prefix",
+			in:    oidA + ":dir/name with space: ü.txt\x001\x00alpha\n",
 			oid:   oidA,
 			query: "alpha",
 			want: SearchResult{Files: []SearchFile{{
-				Path:  "dir/name with space.txt",
+				Path:  "dir/name with space: ü.txt",
 				Lines: []SearchLine{{Number: 1, Text: "alpha", Ranges: []SearchRange{{Start: 0, End: 5}}}},
 			}}},
 		},

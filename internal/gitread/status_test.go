@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 )
 
@@ -139,7 +140,11 @@ func TestStatusWorktree(t *testing.T) {
 	writeFile(t, dir, "both.txt", "base\nstaged\nunstaged\n")
 
 	// Rename with spaces and non-ASCII characters in both names.
-	gitFixture(t, dir, "mv", "old name.txt", "new\nname ü.txt")
+	renamed, untracked := "new\nname ü.txt", "new\nline ü.txt"
+	if runtime.GOOS == "windows" {
+		renamed, untracked = "new name ü.txt", "new line ü.txt"
+	}
+	gitFixture(t, dir, "mv", "old name.txt", renamed)
 
 	// Deleted from the worktree only.
 	removeFile(t, dir, "gone.txt")
@@ -151,7 +156,7 @@ func TestStatusWorktree(t *testing.T) {
 
 	// Untracked files are listed individually, including below directories,
 	// and paths are never quoted. ignored.log must not appear.
-	writeFile(t, dir, "new\nline ü.txt", "untracked\n")
+	writeFile(t, dir, untracked, "untracked\n")
 	writeFile(t, dir, "dir/nested file.txt", "untracked\n")
 	writeFile(t, dir, "ignored.log", "ignored\n")
 
@@ -159,11 +164,11 @@ func TestStatusWorktree(t *testing.T) {
 		{Path: "staged.txt", Kind: "modified", Comparison: "staged"},
 		{Path: "both.txt", Kind: "modified", Comparison: "staged"},
 		{Path: "both.txt", Kind: "modified", Comparison: "unstaged"},
-		{Path: "new\nname ü.txt", OldPath: "old name.txt", Kind: "renamed", Comparison: "staged"},
+		{Path: renamed, OldPath: "old name.txt", Kind: "renamed", Comparison: "staged"},
 		{Path: "gone.txt", Kind: "deleted", Comparison: "unstaged"},
 		{Path: "dropped.txt", Kind: "added", Comparison: "staged"},
 		{Path: "dropped.txt", Kind: "deleted", Comparison: "unstaged"},
-		{Path: "new\nline ü.txt", Kind: "untracked", Comparison: "untracked"},
+		{Path: untracked, Kind: "untracked", Comparison: "untracked"},
 		{Path: "dir/nested file.txt", Kind: "untracked", Comparison: "untracked"},
 	}
 

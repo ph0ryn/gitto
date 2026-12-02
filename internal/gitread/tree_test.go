@@ -201,9 +201,9 @@ func TestCommitTreeListsRepoFiles(t *testing.T) {
 	writeFile(t, dir, "plain.txt", "plain\n")
 	writeFile(t, dir, "dir/nested file.txt", "nested\n")
 	writeFile(t, dir, "-leading.txt", "dash\n")
-	writeFile(t, dir, "tab\tname.txt", "tab\n")
 	writeFile(t, dir, "ünïcode/naïve.txt", "unicode\n")
 	if runtime.GOOS != "windows" {
+		writeFile(t, dir, "tab\tname.txt", "tab\n")
 		writeFile(t, dir, "new\nline.txt", "newline\n")
 	}
 	writeFile(t, dir, "run.sh", "#!/bin/sh\n")
@@ -223,15 +223,13 @@ func TestCommitTreeListsRepoFiles(t *testing.T) {
 		{Path: "dir/nested file.txt", Mode: "100644", OID: revParse(t, dir, "HEAD:dir/nested file.txt")},
 		{Path: "plain.txt", Mode: "100644", OID: revParse(t, dir, "HEAD:plain.txt")},
 		{Path: "run.sh", Mode: runMode, OID: revParse(t, dir, "HEAD:run.sh")},
-		{Path: "tab\tname.txt", Mode: "100644", OID: revParse(t, dir, "HEAD:tab\tname.txt")},
 		{Path: "ünïcode/naïve.txt", Mode: "100644", OID: revParse(t, dir, "HEAD:ünïcode/naïve.txt")},
 	}
 	if runtime.GOOS != "windows" {
-		want = append(want, TreeEntry{
-			Path: "new\nline.txt",
-			Mode: "100644",
-			OID:  revParse(t, dir, "HEAD:new\nline.txt"),
-		})
+		want = append(want,
+			TreeEntry{Path: "new\nline.txt", Mode: "100644", OID: revParse(t, dir, "HEAD:new\nline.txt")},
+			TreeEntry{Path: "tab\tname.txt", Mode: "100644", OID: revParse(t, dir, "HEAD:tab\tname.txt")},
+		)
 	}
 
 	repo := mustDiscover(t, dir)
@@ -405,27 +403,25 @@ func TestIndexTreeUnbornHead(t *testing.T) {
 
 	writeFile(t, dir, "staged.txt", "staged\n")
 	writeFile(t, dir, "dir/nested file.txt", "nested\n")
-	writeFile(t, dir, "tab\tname.txt", "tab\n")
 	if runtime.GOOS != "windows" {
+		writeFile(t, dir, "tab\tname.txt", "tab\n")
 		writeFile(t, dir, "new\nline.txt", "newline\n")
 	}
 	writeFile(t, dir, "untracked.txt", "untracked\n")
-	gitFixture(t, dir, "add", "staged.txt", "dir", "tab\tname.txt")
+	gitFixture(t, dir, "add", "staged.txt", "dir")
 	if runtime.GOOS != "windows" {
-		gitFixture(t, dir, "add", "new\nline.txt")
+		gitFixture(t, dir, "add", "new\nline.txt", "tab\tname.txt")
 	}
 
 	want := []TreeEntry{
 		{Path: "dir/nested file.txt", Mode: "100644", OID: revParse(t, dir, ":dir/nested file.txt")},
 		{Path: "staged.txt", Mode: "100644", OID: revParse(t, dir, ":staged.txt")},
-		{Path: "tab\tname.txt", Mode: "100644", OID: revParse(t, dir, ":tab\tname.txt")},
 	}
 	if runtime.GOOS != "windows" {
-		want = append(want, TreeEntry{
-			Path: "new\nline.txt",
-			Mode: "100644",
-			OID:  revParse(t, dir, ":new\nline.txt"),
-		})
+		want = append(want,
+			TreeEntry{Path: "new\nline.txt", Mode: "100644", OID: revParse(t, dir, ":new\nline.txt")},
+			TreeEntry{Path: "tab\tname.txt", Mode: "100644", OID: revParse(t, dir, ":tab\tname.txt")},
+		)
 	}
 	assertTreeEntries(t, mustIndexTree(t, repo), want)
 }
