@@ -33,8 +33,11 @@ func main() {
 }
 
 func run(args []string, out io.Writer) error {
-	const usage = "usage: gitto <repository-directory> | gitto --status | gitto --stop | gitto --version"
-	if len(args) != 1 {
+	const usage = "usage: gitto [repository-directory] | gitto --status | gitto --stop | gitto --version"
+	if len(args) == 0 {
+		args = []string{"."}
+	}
+	if len(args) > 1 {
 		return errors.New(usage)
 	}
 	switch args[0] {

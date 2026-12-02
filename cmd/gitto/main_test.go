@@ -2,12 +2,29 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/ph0ryn/gitto/internal/gitread"
 	"github.com/ph0ryn/gitto/internal/version"
 )
+
+func TestRunWithoutArgumentsMatchesDot(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("GITTO_TEST_PORT", "")
+
+	var gitErr *gitread.CommandError
+	want := run([]string{"."}, io.Discard)
+	if !errors.As(want, &gitErr) {
+		t.Fatalf("run with explicit directory returned %v, want a Git discovery error", want)
+	}
+	if got := run(nil, io.Discard); got == nil || got.Error() != want.Error() {
+		t.Errorf("run with no arguments returned %v, want %v", got, want)
+	}
+}
 
 func TestSecretIsStableAndRejectsInvalidData(t *testing.T) {
 	state := t.TempDir()
