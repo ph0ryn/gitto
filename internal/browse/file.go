@@ -161,8 +161,9 @@ func additionDiff(path string, object gitread.Object) (DiffResult, error) {
 	return DiffResult{Files: []DiffFile{file}}, nil
 }
 
-// ReadFile returns a named version. Deletions open the comparison's old
-// version with an explicit label, while a diff line can select either side.
+// ReadFile returns a named version. When the compared side no longer has the
+// file, it opens the content the deletion removed and labels it deleted; a diff
+// line can select either side instead.
 func ReadFile(ctx context.Context, repo gitread.Repository, target Target, req FileRequest) (FileContent, error) {
 	req, err := checkedFileRequest(target, req)
 	if err != nil {
@@ -185,7 +186,7 @@ func ReadFile(ctx context.Context, repo gitread.Repository, target Target, req F
 	}
 	deleted := object == nil && !oldSide
 	if deleted {
-		object, err = comparedFile(ctx, repo, target, req, previous, true)
+		object, err = deletedFile(ctx, repo, target, req, previous)
 		if err != nil {
 			return FileContent{}, err
 		}
@@ -199,18 +200,35 @@ func ReadFile(ctx context.Context, repo gitread.Repository, target Target, req F
 		data.Path = req.OldPath
 	}
 	if !data.Binary && !data.Truncated {
-		patch, err := readDiff(ctx, repo, target, req)
-		if err != nil {
-			return FileContent{}, err
-		}
-		for _, file := range patch.Files {
-			if file.Path == req.Path {
-				data.Marks = gutterMarks(file.Hunks, oldSide || deleted, lineCount(data.Text))
-				break
+		if deleted {
+			data.Marks = deletedMarks(lineCount(data.Text))
+		} else {
+			patch, err := readDiff(ctx, repo, target, req)
+			if err != nil {
+				return FileContent{}, err
+			}
+			for _, file := range patch.Files {
+				if file.Path == req.Path {
+					data.Marks = gutterMarks(file.Hunks, oldSide, lineCount(data.Text))
+					break
+				}
 			}
 		}
 	}
 	return data, nil
+}
+
+// deletedFile returns the content a deletion removed. The Files pane compares
+// HEAD with the worktree, so an unstaged deletion still has its content in the
+// index while a staged deletion only has it in HEAD.
+func deletedFile(ctx context.Context, repo gitread.Repository, target Target, req FileRequest, previous string) (*gitread.Object, error) {
+	if req.Compare == gitread.Worktree {
+		object, err := indexFile(ctx, repo, previous, 0)
+		if err != nil || object != nil {
+			return object, err
+		}
+	}
+	return comparedFile(ctx, repo, target, req, previous, true)
 }
 
 func comparedFile(ctx context.Context, repo gitread.Repository, target Target, req FileRequest, previous string, old bool) (*gitread.Object, error) {
@@ -385,6 +403,16 @@ func blockMarks(removed, added []int, old bool, nextNew, total int) []FileMark {
 	}
 	if len(removed) > len(added) && total > 0 {
 		marks = append(marks, FileMark{Line: min(max(nextNew, 1), total), Kind: "boundary"})
+	}
+	return marks
+}
+
+// deletedMarks marks a whole version in place of a file that is gone from the
+// worktree, because none of its lines is left on disk.
+func deletedMarks(total int) []FileMark {
+	marks := make([]FileMark, 0, total)
+	for line := 1; line <= total; line++ {
+		marks = append(marks, FileMark{Line: line, Kind: "deleted"})
 	}
 	return marks
 }
