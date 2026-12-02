@@ -1,13 +1,13 @@
 /**
  * Process side of the browser regression: a free loopback port, the isolated
  * gitto CLI registration, the fake browser that captures the URL, and daemon
- * cleanup.
+ * cleanup through the CLI's own authenticated --status and --stop commands.
  *
  * The runner never uses the user's gitto data directory and never talks to an
  * existing daemon. It selects a free unprivileged loopback port, passes
  * GITTO_TEST_PORT and GITTO_DATA_DIR only to the CLI it starts, verifies the
  * listener with the control secret created in that data directory, and stops
- * only that listener afterwards.
+ * only that listener afterwards. No PID lookup or signal is used for cleanup.
  */
 
 import { execFile, execFileSync } from "node:child_process";
@@ -252,36 +252,96 @@ export async function assertDaemonOwnership(state, port) {
   }
 }
 
-async function listeningPids(port) {
+/**
+ * Environment for one CLI invocation of this run. Only the child receives the
+ * isolated data directory and test port; the fake launcher is inherited so an
+ * open records the URL it asks the desktop to open.
+ */
+function cliEnvironment({ state, port, fakeBrowser }) {
+  return {
+    ...process.env,
+    GITTO_DATA_DIR: state,
+    GITTO_TEST_PORT: String(port),
+    ...(fakeBrowser?.environment ?? {}),
+  };
+}
+
+/** Run the real CLI and report its exit status instead of throwing on error. */
+export async function runCLI(cli, args, { timeout = 30_000 } = {}) {
   try {
-    const { stdout } = await exec("lsof", [
-      "-nP",
-      `-iTCP:${port}`,
-      "-sTCP:LISTEN",
-      "-t",
-    ]);
-    return [...new Set(stdout.split(/\s+/).filter(Boolean).map(Number))].filter((pid) =>
-      Number.isInteger(pid) && pid > 0,
-    );
+    const { stdout, stderr } = await exec(cli.binary, args, {
+      env: cliEnvironment(cli),
+      timeout,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    return { code: 0, stdout: stdout.trim(), stderr: stderr.trim() };
   } catch (error) {
-    if (error.stdout === "" && error.code === 1) return [];
-    // lsof is absent on some Linux systems; try ss.
-    try {
-      const { stdout } = await exec("ss", ["-ltnp", `sport = :${port}`]);
-      return [...new Set([...stdout.matchAll(/pid=(\d+)/g)].map((match) => Number(match[1])))];
-    } catch {
-      if (error.code === 1) return [];
-      throw new Error(`E2E: cannot find the listener on port ${port}: ${error.message}`);
-    }
+    return {
+      code: typeof error.code === "number" ? error.code : null,
+      stdout: (error.stdout ?? "").trim(),
+      stderr: (error.stderr ?? "").trim(),
+      launchError: typeof error.code === "number" ? undefined : error.message,
+    };
   }
 }
 
+function failureDetail(result) {
+  const code = result.code === null ? "unknown" : result.code;
+  return (
+    `exit ${code}` +
+    (result.stdout ? `, stdout ${JSON.stringify(result.stdout)}` : "") +
+    (result.stderr ? `, stderr ${JSON.stringify(result.stderr)}` : "") +
+    (result.launchError ? `, ${result.launchError}` : "")
+  );
+}
+
+/** Read gitto --status and accept only the documented running/stopped lines. */
+export async function queryStatus(cli) {
+  const result = await runCLI(cli, ["--status"]);
+  if (result.code !== 0) {
+    throw new Error(`E2E: gitto --status failed (${failureDetail(result)})`);
+  }
+  if (result.stdout === "gitto is running") return { status: "running", ...result };
+  if (result.stdout === "gitto is stopped") return { status: "stopped", ...result };
+  throw new Error(
+    `E2E: gitto --status printed ${JSON.stringify(result.stdout)}; expected ` +
+      '"gitto is running" or "gitto is stopped"',
+  );
+}
+
+/** Run gitto --stop and accept only the documented stopped/already lines. */
+export async function stopWithCLI(cli) {
+  const result = await runCLI(cli, ["--stop"]);
+  if (result.code !== 0) {
+    throw new Error(`E2E: gitto --stop failed (${failureDetail(result)})`);
+  }
+  if (result.stdout === "gitto stopped") return { outcome: "stopped", ...result };
+  if (result.stdout === "gitto is already stopped") return { outcome: "already stopped", ...result };
+  throw new Error(
+    `E2E: gitto --stop printed ${JSON.stringify(result.stdout)}; expected ` +
+      '"gitto stopped" or "gitto is already stopped"',
+  );
+}
+
 /**
- * Stop the listener this run started. Ownership is re-checked first; a process
- * that does not answer with this run's secret is left alone and reported.
+ * Stop the daemon this run owns through the CLI, not through a PID.
+ *
+ * Ownership is re-proven with this run's control secret before --stop is
+ * invoked, so an unrelated listener is reported and left alone. After the CLI
+ * returns, the port must be free and --status must report stopped.
  */
-export async function stopDaemon({ state, port }) {
-  if (!(await portInUse(port))) return { stopped: false, reason: "listener already gone" };
+export async function stopOwnedDaemon({ binary, state, port, fakeBrowser }) {
+  const cli = { binary, state, port, fakeBrowser };
+  if (!(await portInUse(port))) {
+    const status = await queryStatus(cli);
+    if (status.status !== "stopped") {
+      throw new Error(
+        `E2E: nothing listens on ${HOST}:${port} but gitto --status printed ` +
+          JSON.stringify(status.stdout),
+      );
+    }
+    return { stopped: false, reason: "listener already gone", status: status.stdout };
+  }
 
   try {
     await assertDaemonOwnership(state, port);
@@ -289,29 +349,20 @@ export async function stopDaemon({ state, port }) {
     return { stopped: false, reason: `left another listener alone: ${error.message}` };
   }
 
-  const pids = await listeningPids(port);
-  if (pids.length === 0) {
-    return { stopped: false, reason: "listener disappeared before it could be stopped" };
-  }
-  for (const pid of pids) process.kill(pid, "SIGTERM");
-  try {
-    await waitFor(async () => !(await portInUse(port)), `stop the test daemon on port ${port}`, 10_000);
-    return { stopped: true, pids, signal: "SIGTERM" };
-  } catch {
-    for (const pid of pids) {
-      try {
-        process.kill(pid, "SIGKILL");
-      } catch {
-        // The process may have exited between the wait and the kill.
-      }
-    }
-    await waitFor(
-      async () => !(await portInUse(port)),
-      `force-stop the test daemon on port ${port}`,
-      5_000,
+  const command = await stopWithCLI(cli);
+  await waitFor(
+    async () => !(await portInUse(port)),
+    `gitto --stop released ${HOST}:${port}`,
+    10_000,
+  );
+  const status = await queryStatus(cli);
+  if (status.status !== "stopped") {
+    throw new Error(
+      `E2E: gitto --status printed ${JSON.stringify(status.stdout)} after --stop returned ` +
+        JSON.stringify(command.stdout),
     );
-    return { stopped: true, pids, signal: "SIGKILL" };
   }
+  return { stopped: true, output: command.stdout, status: status.stdout };
 }
 
 /** True when a Chrome binary exists, used by the preflight report only. */

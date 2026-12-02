@@ -18,12 +18,24 @@ import assert from "node:assert/strict";
 import { chromium } from "playwright-core";
 
 import { CHROME_ARGS } from "./lib/chrome.mjs";
-import { waitFor, WORKSPACE_ROUTE } from "./lib/process.mjs";
+import {
+  assertDaemonOwnership,
+  assertPortFree,
+  queryStatus,
+  registerWorktree,
+  stopOwnedDaemon,
+  waitFor,
+  WORKSPACE_ROUTE,
+} from "./lib/process.mjs";
 
 const LINE = 2;
 
 function rowName(path, comparison) {
   return `${path} diff (${comparison} · modified)`;
+}
+
+function reconnectBanner(page) {
+  return page.getByRole("status").filter({ hasText: "Connection lost." });
 }
 
 function urlFor(base, parameters) {
@@ -64,9 +76,12 @@ async function codeText(page) {
 
 /**
  * Run the scenario. `url` is the workspace URL printed by the real CLI and
- * `baseOrigin` is the exact loopback origin the browser may reach.
+ * `baseOrigin` is the exact loopback origin the browser may reach. `cli`
+ * carries the same binary, state directory, port and fake launcher so the test
+ * can stop and restart the daemon through its own commands while both tabs are
+ * subscribed.
  */
-export async function runScenario({ url, baseOrigin, fixture, chromePath, artifactsDir }) {
+export async function runScenario({ url, baseOrigin, fixture, chromePath, artifactsDir, cli }) {
   const partial = fixture.partialPath;
   const stable = fixture.stablePath;
   const diagnostics = [];
@@ -189,6 +204,54 @@ export async function runScenario({ url, baseOrigin, fixture, chromePath, artifa
       "the working tab must update without a page reload",
     );
 
+    // ---- Stop and restart the daemon while both subscriptions are live. ---
+    // The test never signals a PID: --status and --stop go through the CLI,
+    // and ownership of the listener is proven with this run's control secret
+    // before and after the restart.
+    const beforeStop = await queryStatus(cli);
+    assert.equal(beforeStop.status, "running");
+    const stopResult = await stopOwnedDaemon(cli);
+    assert.equal(stopResult.output, "gitto stopped");
+    // The CLI has returned, so its listener must be gone and --status must
+    // report the stopped state.
+    await assertPortFree(cli.port);
+    const afterStop = await queryStatus(cli);
+    assert.equal(afterStop.status, "stopped");
+
+    const workingBanner = reconnectBanner(working);
+    const fixedBanner = reconnectBanner(fixed);
+    await workingBanner.waitFor({ state: "visible", timeout: 20_000 });
+    await fixedBanner.waitFor({ state: "visible", timeout: 20_000 });
+    assert.equal(fixed.url(), fixedSelectionURL, "the fixed tab's URL must survive the stop");
+    assert.equal(await codeText(fixed), fixedText, "the fixed text must survive the stop");
+    assert.equal(
+      await working.evaluate(() => window.__gittoE2E),
+      "kept",
+      "a daemon stop must not reload the working tab",
+    );
+
+    const restart = await registerWorktree({
+      binary: cli.binary,
+      root: fixture.root,
+      state: cli.state,
+      port: cli.port,
+      fakeBrowser: cli.fakeBrowser,
+    });
+    assert.equal(
+      restart.url.href,
+      url,
+      "restarting the same worktree must reuse the same stable URL",
+    );
+    await assertDaemonOwnership(cli.state, cli.port);
+    await workingBanner.waitFor({ state: "hidden", timeout: 30_000 });
+    await fixedBanner.waitFor({ state: "hidden", timeout: 30_000 });
+    assert.equal(
+      await working.evaluate(() => window.__gittoE2E),
+      "kept",
+      "reconnecting must not reload the working tab",
+    );
+    assert.equal(await codeText(fixed), fixedText, "the fixed text must survive the restart");
+
     // Tab B keeps the fixed text, the selection and the URL.
     assert.equal(fixed.url(), fixedSelectionURL, "the fixed tab's URL must not change");
     const fixedAfter = await codeText(fixed);
@@ -230,6 +293,9 @@ export async function runScenario({ url, baseOrigin, fixture, chromePath, artifa
       fixedSelectionURL,
       initialCommit: fixture.initialCommit,
       externalCommit: external.commit,
+      restartURL: new URL(restart.url.href).href,
+      stopOutput: stopResult.output,
+      statusAfterStop: afterStop.status,
       finalURL: fixed.url(),
       firstDisplayMs,
       fileOpenMs,

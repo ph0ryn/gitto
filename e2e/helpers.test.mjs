@@ -37,11 +37,14 @@ import {
   assertPortFree,
   createFakeBrowser,
   portInUse,
+  queryStatus,
   readCapturedUrl,
   registerWorktree,
+  runCLI,
   selectFreePort,
   sleep,
-  stopDaemon,
+  stopOwnedDaemon,
+  stopWithCLI,
 } from "./lib/process.mjs";
 
 const exec = promisify(execFile);
@@ -186,19 +189,117 @@ test(
   },
 );
 
-test("stopDaemon leaves a listener that does not own this run's secret", async (t) => {
+test("stopOwnedDaemon leaves a listener that does not own this run's secret", async (t) => {
   const directory = await tempDirectory(t);
   const state = join(directory, "state");
   await mkdir(state, { recursive: true });
   await writeFile(join(state, "control.key"), "00".repeat(32) + "\n", "utf8");
 
+  // A CLI that would announce a stop proves the test never calls it when
+  // ownership cannot be proven.
+  const marker = join(directory, "stop-invoked");
+  const binary = join(directory, "fake-gitto");
+  await writeFile(
+    binary,
+    [
+      "#!/bin/sh",
+      `printf 'invoked\\n' > "${marker}"`,
+      "printf 'gitto stopped\\n'",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(binary, 0o755);
+
   const { port } = await startTcpServer(t, (socket) => {
     socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
   });
 
-  const result = await stopDaemon({ state, port });
+  const result = await stopOwnedDaemon({ binary, state, port });
   assert.equal(result.stopped, false);
   assert.match(result.reason, /left another listener alone/);
   await sleep(50);
   assert.equal(await portInUse(port), true, "the unrelated listener must stay alive");
+  await assert.rejects(readFile(marker), /ENOENT/, "gitto --stop must not run for another listener");
+});
+
+test("status and stop helpers accept only the documented CLI contract", { skip: !POSIX }, async (t) => {
+  const directory = await tempDirectory(t);
+  const binary = join(directory, "fake-gitto");
+  await writeFile(
+    binary,
+    [
+      "#!/bin/sh",
+      'dir=$(dirname "$0")',
+      'test -n "$GITTO_DATA_DIR" || exit 4',
+      'test -n "$GITTO_TEST_PORT" || exit 5',
+      'printf "%s\\n" "$1" >> "$dir/cli.log"',
+      'case "$1" in',
+      '  --status) cat "$dir/status.txt"; exit "$(cat "$dir/status.code")" ;;',
+      '  --stop) cat "$dir/stop.txt"; exit "$(cat "$dir/stop.code")" ;;',
+      "esac",
+      "exit 9",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(binary, 0o755);
+  const cli = { binary, state: join(directory, "state"), port: 47319 };
+
+  const set = async (status, statusCode, stop, stopCode) => {
+    await writeFile(join(directory, "status.txt"), status, "utf8");
+    await writeFile(join(directory, "status.code"), `${statusCode}\n`, "utf8");
+    await writeFile(join(directory, "stop.txt"), stop, "utf8");
+    await writeFile(join(directory, "stop.code"), `${stopCode}\n`, "utf8");
+  };
+
+  await set("gitto is running\n", 0, "gitto stopped\n", 0);
+  assert.equal((await queryStatus(cli)).status, "running");
+  assert.equal((await stopWithCLI(cli)).outcome, "stopped");
+
+  await set("gitto is stopped\n", 0, "gitto is already stopped\n", 0);
+  assert.equal((await queryStatus(cli)).status, "stopped");
+  assert.equal((await stopWithCLI(cli)).outcome, "already stopped");
+
+  await set("gitto: not a status\n", 0, "gitto: not a stop\n", 0);
+  await assert.rejects(queryStatus(cli), /printed "gitto: not a status"/);
+  await assert.rejects(stopWithCLI(cli), /printed "gitto: not a stop"/);
+
+  await set("gitto: status failed\n", 3, "gitto: stop failed\n", 4);
+  await assert.rejects(queryStatus(cli), /gitto --status failed \(exit 3/);
+  await assert.rejects(stopWithCLI(cli), /gitto --stop failed \(exit 4/);
+
+  assert.deepEqual((await readFile(join(directory, "cli.log"), "utf8")).trim().split("\n"), [
+    "--status",
+    "--stop",
+    "--status",
+    "--stop",
+    "--status",
+    "--stop",
+    "--status",
+    "--stop",
+  ]);
+});
+
+test("stopOwnedDaemon reports a stopped CLI when no listener remains", { skip: !POSIX }, async (t) => {
+  const directory = await tempDirectory(t);
+  const binary = join(directory, "fake-gitto");
+  await writeFile(binary, "#!/bin/sh\nprintf 'gitto is stopped\\n'\n", "utf8");
+  await chmod(binary, 0o755);
+  const port = await selectFreePort();
+
+  const result = await stopOwnedDaemon({ binary, state: join(directory, "state"), port });
+  assert.equal(result.stopped, false);
+  assert.equal(result.reason, "listener already gone");
+  assert.equal(result.status, "gitto is stopped");
+});
+
+test("runCLI reports a nonzero CLI exit without throwing", { skip: !POSIX }, async (t) => {
+  const directory = await tempDirectory(t);
+  const binary = join(directory, "fake-gitto");
+  await writeFile(binary, "#!/bin/sh\nprintf 'boom\\n' >&2\nexit 7\n", "utf8");
+  await chmod(binary, 0o755);
+  const result = await runCLI({ binary, state: directory, port: 47319 }, ["--status"]);
+  assert.equal(result.code, 7);
+  assert.equal(result.stderr, "boom");
 });

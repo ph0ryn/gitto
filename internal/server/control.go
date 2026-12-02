@@ -22,6 +22,7 @@ import (
 const (
 	readyPath    = "/control/ready"
 	registerPath = "/control/register"
+	stopPath     = "/control/stop"
 )
 
 type registration struct {
@@ -30,7 +31,9 @@ type registration struct {
 
 // NewControl handles CLI-only requests. The secret is stored in the current
 // user's app data directory and is never included in browser-facing responses.
-func NewControl(host, secret string, registry *workspace.Registry) http.Handler {
+// onStop signals a graceful shutdown; without it the stop route reports that
+// shutdown is unavailable rather than accepting a request it cannot serve.
+func NewControl(host, secret string, registry *workspace.Registry, onStop func()) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+readyPath, func(w http.ResponseWriter, r *http.Request) {
 		nonce := r.Header.Get("Gitto-Challenge")
@@ -43,7 +46,7 @@ func NewControl(host, secret string, registry *workspace.Registry) http.Handler 
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST "+registerPath, func(w http.ResponseWriter, r *http.Request) {
-		if !hmac.Equal([]byte(r.Header.Get("Authorization")), []byte("Bearer "+secret)) {
+		if !authorized(r, secret) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -65,6 +68,18 @@ func NewControl(host, secret string, registry *workspace.Registry) http.Handler 
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(entry)
+	})
+	mux.HandleFunc("POST "+stopPath, func(w http.ResponseWriter, r *http.Request) {
+		if !authorized(r, secret) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if onStop == nil {
+			http.Error(w, "shutdown unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		onStop()
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -106,9 +121,11 @@ func CheckControl(ctx context.Context, client *http.Client, baseURL, secret stri
 		return err
 	}
 	defer res.Body.Close()
-	if res.StatusCode != http.StatusNoContent ||
-		!hmac.Equal([]byte(res.Header.Get("Gitto-Proof")), []byte(controlProof(secret, challenge))) {
+	if res.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("port is occupied by a different service (%s)", res.Status)
+	}
+	if !hmac.Equal([]byte(res.Header.Get("Gitto-Proof")), []byte(controlProof(secret, challenge))) {
+		return fmt.Errorf("daemon authentication failed at %s: invalid readiness proof", baseURL)
 	}
 	return nil
 }
@@ -123,7 +140,7 @@ func Register(ctx context.Context, client *http.Client, baseURL, secret, path st
 	if err != nil {
 		return workspace.Entry{}, err
 	}
-	req.Header.Set("Authorization", "Bearer "+secret)
+	authorizeControl(req, secret)
 	req.Header.Set("Content-Type", "application/json")
 	res, err := client.Do(req)
 	if err != nil {
@@ -131,11 +148,7 @@ func Register(ctx context.Context, client *http.Client, baseURL, secret, path st
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		body, readErr := io.ReadAll(io.LimitReader(res.Body, 4096))
-		if readErr != nil {
-			return workspace.Entry{}, fmt.Errorf("register worktree (%s): %w", res.Status, readErr)
-		}
-		return workspace.Entry{}, fmt.Errorf("register worktree (%s): %s", res.Status, strings.TrimSpace(string(body)))
+		return workspace.Entry{}, controlError("register worktree", res)
 	}
 	var entry workspace.Entry
 	if err := json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&entry); err != nil {
@@ -145,6 +158,41 @@ func Register(ctx context.Context, client *http.Client, baseURL, secret, path st
 		return workspace.Entry{}, fmt.Errorf("registration response missing worktree ID")
 	}
 	return entry, nil
+}
+
+// RequestStop asks an already verified daemon to shut down gracefully. Callers
+// must call CheckControl first so the secret is only sent to the user's daemon.
+func RequestStop(ctx context.Context, client *http.Client, baseURL, secret string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+stopPath, nil)
+	if err != nil {
+		return err
+	}
+	authorizeControl(req, secret)
+	res, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		return controlError("stop daemon", res)
+	}
+	return nil
+}
+
+func authorized(r *http.Request, secret string) bool {
+	return hmac.Equal([]byte(r.Header.Get("Authorization")), []byte("Bearer "+secret))
+}
+
+func authorizeControl(req *http.Request, secret string) {
+	req.Header.Set("Authorization", "Bearer "+secret)
+}
+
+func controlError(action string, res *http.Response) error {
+	body, err := io.ReadAll(io.LimitReader(res.Body, 4096))
+	if err != nil {
+		return fmt.Errorf("%s (%s): %w", action, res.Status, err)
+	}
+	return fmt.Errorf("%s (%s): %s", action, res.Status, strings.TrimSpace(string(body)))
 }
 
 func controlProof(secret, challenge string) string {
