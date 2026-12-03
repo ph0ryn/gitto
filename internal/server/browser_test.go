@@ -1,18 +1,29 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"time"
 
+	"github.com/ph0ryn/gitto/internal/browse"
+	"github.com/ph0ryn/gitto/internal/gitread"
 	"github.com/ph0ryn/gitto/internal/workspace"
 )
+
+// testHost is the loopback address the browser handlers answer for.
+const testHost = "127.0.0.1:47319"
 
 func TestBrowserViewTreeAndStaleGeneration(t *testing.T) {
 	workspaceDir, err := filepath.EvalSymlinks(t.TempDir())
@@ -40,7 +51,7 @@ func TestBrowserViewTreeAndStaleGeneration(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = monitor.Close() })
 
-	const host = "127.0.0.1:47319"
+	const host = testHost
 	server := NewBrowser(host, registry, monitor, fstest.MapFS{
 		"index.html": {Data: []byte("<title>gitto</title>")},
 	})
@@ -154,7 +165,7 @@ func TestBrowserViewTreeAndStaleGeneration(t *testing.T) {
 }
 
 func TestBrowserRejectsForeignOrigins(t *testing.T) {
-	const host = "127.0.0.1:47319"
+	const host = testHost
 	server := NewBrowser(host, nil, nil, nil)
 	for _, pair := range [][2]string{
 		{"wrong.example", "http://" + host},
@@ -167,5 +178,253 @@ func TestBrowserRejectsForeignOrigins(t *testing.T) {
 		if res.Code != http.StatusForbidden {
 			t.Fatalf("foreign requests must be forbidden, got %d", res.Code)
 		}
+	}
+}
+
+// viewFixture is one registered worktree with one commit, served by a browser
+// and watched by the monitor the way an open tab's /events request watches it.
+type viewFixture struct {
+	t       *testing.T
+	root    string
+	handle  http.Handler
+	base    string
+	monitor *workspace.Monitor
+	watch   workspace.WatchTarget
+}
+
+func newViewFixture(t *testing.T) *viewFixture {
+	t.Helper()
+	workspaceDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(workspaceDir, "repo")
+	if out, err := exec.Command("git", "init", "-q", root).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	f := &viewFixture{t: t, root: root}
+	f.write("tracked.txt", "one\n")
+	f.git("add", "tracked.txt")
+	f.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgSign=false", "commit", "-qm", "Commit")
+	registry, err := workspace.OpenRegistry(filepath.Join(workspaceDir, "registry.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := registry.Register(root, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.monitor, err = workspace.NewMonitor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.monitor.Close() })
+	repo, err := gitread.Discover(context.Background(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.handle = NewBrowser(testHost, registry, f.monitor, nil)
+	f.base = "/api/w/" + entry.ID
+	f.watch = workspace.WatchTarget{Root: repo.Root, Bare: repo.Bare, GitDir: repo.GitDir, CommonDir: repo.CommonDir}
+	return f
+}
+
+func (f *viewFixture) git(args ...string) string {
+	f.t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = f.root
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		f.t.Fatalf("git %v: %v: %s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func (f *viewFixture) write(name, content string) {
+	f.t.Helper()
+	if err := os.WriteFile(filepath.Join(f.root, name), []byte(content), 0o644); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *viewFixture) get(path string) *httptest.ResponseRecorder {
+	f.t.Helper()
+	req := httptest.NewRequest("GET", "http://"+testHost+path, nil)
+	res := httptest.NewRecorder()
+	f.handle.ServeHTTP(res, req)
+	return res
+}
+
+// TestBrowserViewStalenessFollowsTarget keeps the worktree changing under
+// /view, so monitor updates land while a view is being read. A worktree view
+// must report such an update as stale, and a fixed commit, whose content the
+// update cannot change, must not: discarding it would fail for no reason.
+func TestBrowserViewStalenessFollowsTarget(t *testing.T) {
+	f := newViewFixture(t)
+	// An open tab subscribes to /events, which is what gives the worktree a
+	// generation that can move; without a subscription every generation is zero.
+	_, release, err := f.monitor.Subscribe(f.watch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	fixed := f.base + "/view?kind=commit&name=" + f.git("rev-parse", "HEAD")
+
+	fixedConflicts, worktreeConflicts, reads := 0, 0, 0
+	deadline := time.Now().Add(3 * time.Second)
+	for ; reads < 40 || time.Now().Before(deadline); reads++ {
+		f.write("tracked.txt", "churn "+strconv.Itoa(reads)+"\n")
+		if res := f.get(fixed); res.Code == http.StatusConflict {
+			fixedConflicts++
+		} else if res.Code != http.StatusOK {
+			t.Fatalf("fixed commit view = %d: %s", res.Code, res.Body.String())
+		}
+		if res := f.get(f.base + "/view"); res.Code == http.StatusConflict {
+			worktreeConflicts++
+		} else if res.Code != http.StatusOK {
+			t.Fatalf("worktree view = %d: %s", res.Code, res.Body.String())
+		}
+	}
+	if f.monitor.Generation(f.watch) == 0 {
+		t.Fatal("the worktree was never reported as changed, so the test did not check staleness")
+	}
+	if worktreeConflicts == 0 {
+		t.Fatalf("%d worktree views saw no update while reading; the test needs an update inside a read window", reads)
+	}
+	if fixedConflicts != 0 {
+		t.Fatalf("%d of %d fixed commit views reported a worktree change as stale", fixedConflicts, reads)
+	}
+}
+
+// TestBrowserFixedCommitViewsShareReads reads one fixed commit from several
+// requests at once, which must neither fail nor race.
+func TestBrowserFixedCommitViewsShareReads(t *testing.T) {
+	f := newViewFixture(t)
+	oid := f.git("rev-parse", "HEAD")
+	paths := []string{
+		f.base + "/view?kind=commit&name=" + oid,
+		f.base + "/tree?working=false&oid=" + oid,
+		f.base + "/diff?working=false&oid=" + oid,
+	}
+	codes := make([]int, 4*len(paths))
+	var wg sync.WaitGroup
+	for i := range codes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			codes[i] = f.get(paths[i%len(paths)]).Code
+		}()
+	}
+	wg.Wait()
+	for i, code := range codes {
+		if code != http.StatusOK {
+			t.Errorf("%s = %d, want %d", paths[i%len(paths)], code, http.StatusOK)
+		}
+	}
+}
+
+// TestFixedReadSharesReads checks the cache and in-flight sharing behind a fixed
+// commit, including a read whose result is empty.
+func TestFixedReadSharesReads(t *testing.T) {
+	var reads atomic.Int32
+	read := func(context.Context) (browse.DiffResult, error) {
+		reads.Add(1)
+		time.Sleep(20 * time.Millisecond)
+		return browse.DiffResult{Files: []browse.DiffFile{}}, nil
+	}
+	var cache fixedRead[browse.DiffResult]
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			result, err := cache.get(context.Background(), "oid", read)
+			if err != nil || len(result.Files) != 0 {
+				t.Errorf("concurrent read = %+v, %v", result, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := reads.Load(); got != 1 {
+		t.Fatalf("concurrent reads ran the read %d times, want 1", got)
+	}
+	// The cached empty result serves the next caller, and a read for another
+	// commit replaces it.
+	if _, err := cache.get(context.Background(), "oid", read); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.get(context.Background(), "other", read); err != nil {
+		t.Fatal(err)
+	}
+	if got := reads.Load(); got != 2 {
+		t.Fatalf("reads = %d, want 2", got)
+	}
+}
+
+// TestFixedReadCancellation checks that a caller's cancellation ends only that
+// caller, and that a read nobody waits for is cancelled.
+func TestFixedReadCancellation(t *testing.T) {
+	release := make(chan struct{})
+	var reads atomic.Int32
+	read := func(context.Context) (string, error) {
+		reads.Add(1)
+		<-release
+		return "value", nil
+	}
+	var cache fixedRead[string]
+	leader, cancelLeader := context.WithCancel(context.Background())
+	defer cancelLeader()
+	leaderErr := make(chan error, 1)
+	go func() {
+		_, err := cache.get(leader, "oid", read)
+		leaderErr <- err
+	}()
+	for reads.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	waiter, cancelWaiter := context.WithCancel(context.Background())
+	waiterErr := make(chan error, 1)
+	go func() {
+		_, err := cache.get(waiter, "oid", read)
+		waiterErr <- err
+	}()
+	cancelWaiter()
+	if err := <-waiterErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled waiter = %v, want context.Canceled", err)
+	}
+	close(release)
+	if err := <-leaderErr; err != nil {
+		t.Fatalf("leader = %v, want the shared read to finish", err)
+	}
+	if got := reads.Load(); got != 1 {
+		t.Fatalf("reads = %d, want 1", got)
+	}
+
+	// A read whose only caller leaves is cancelled rather than left running.
+	abandoned := make(chan struct{})
+	var cancelled atomic.Bool
+	blocking := func(ctx context.Context) (string, error) {
+		close(abandoned)
+		<-ctx.Done()
+		cancelled.Store(true)
+		return "", ctx.Err()
+	}
+	var second fixedRead[string]
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := second.get(ctx, "oid", blocking)
+		done <- err
+	}()
+	<-abandoned
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("abandoned caller = %v, want context.Canceled", err)
+	}
+	for deadline := time.Now().Add(2 * time.Second); !cancelled.Load(); {
+		if time.Now().After(deadline) {
+			t.Fatal("the abandoned read was not cancelled")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

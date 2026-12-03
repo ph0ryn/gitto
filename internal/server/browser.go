@@ -29,12 +29,101 @@ type browser struct {
 }
 
 type viewRepository struct {
-	repo      gitread.Repository
-	watch     workspace.WatchTarget
-	mu        sync.Mutex
-	live      *overview
-	fixedOID  string
-	fixedDiff browse.DiffResult
+	repo         gitread.Repository
+	watch        workspace.WatchTarget
+	mu           sync.Mutex
+	live         *overview
+	fixedDiff    fixedRead[browse.DiffResult]
+	fixedChanges fixedRead[[]gitread.Change]
+}
+
+// fixedRead caches one read of an immutable commit and shares reads that are
+// already running, so requests that open the same commit at the same time run
+// one Git command instead of one each. The cached value belongs to the OID it
+// was read for; a read for another OID replaces it.
+type fixedRead[T any] struct {
+	mu      sync.Mutex
+	oid     string
+	value   T
+	valid   bool
+	flights map[string]*fixedFlight[T]
+}
+
+// fixedFlight is one running read. It is cancelled when its last caller leaves,
+// so an abandoned read stops early while callers that are still waiting keep it.
+type fixedFlight[T any] struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+	oid    string
+	left   int // callers waiting on the read; guarded by fixedRead.mu
+	value  T
+	err    error
+}
+
+// get returns the read for oid, running read once for concurrent callers of the
+// same commit. A caller that is cancelled returns its own error without
+// cancelling a read that another caller still waits for.
+func (c *fixedRead[T]) get(ctx context.Context, oid string, read func(context.Context) (T, error)) (T, error) {
+	c.mu.Lock()
+	if c.valid && c.oid == oid {
+		value := c.value
+		c.mu.Unlock()
+		return value, nil
+	}
+	flight := c.flights[oid]
+	if flight == nil {
+		flightCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		flight = &fixedFlight[T]{ctx: flightCtx, cancel: cancel, done: make(chan struct{}), oid: oid}
+		if c.flights == nil {
+			c.flights = make(map[string]*fixedFlight[T])
+		}
+		c.flights[oid] = flight
+		go c.run(flight, read)
+	}
+	flight.left++
+	c.mu.Unlock()
+
+	select {
+	case <-flight.done:
+		return flight.value, flight.err
+	case <-ctx.Done():
+		c.leave(flight)
+		var zero T
+		return zero, ctx.Err()
+	}
+}
+
+func (c *fixedRead[T]) run(flight *fixedFlight[T], read func(context.Context) (T, error)) {
+	value, err := read(flight.ctx)
+	c.mu.Lock()
+	if err == nil {
+		c.oid, c.value, c.valid = flight.oid, value, true
+	}
+	c.endLocked(flight)
+	flight.value, flight.err = value, err
+	c.mu.Unlock()
+	flight.cancel()
+	close(flight.done)
+}
+
+// leave drops one waiting caller and cancels the read once nobody waits for it.
+func (c *fixedRead[T]) leave(flight *fixedFlight[T]) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	flight.left--
+	if flight.left > 0 {
+		return
+	}
+	c.endLocked(flight)
+	flight.cancel()
+}
+
+// endLocked stops sharing a read that finished or lost its last caller.
+func (c *fixedRead[T]) endLocked(flight *fixedFlight[T]) {
+	if c.flights[flight.oid] == flight {
+		delete(c.flights, flight.oid)
+	}
 }
 
 type overview struct {
@@ -168,19 +257,20 @@ func (b *browser) view(w http.ResponseWriter, r *http.Request, state *viewReposi
 			return
 		}
 	} else {
-		diff, err := state.committedDiff(ctx, target)
+		changes, err = state.committedChanges(ctx, target)
 		if err != nil {
 			b.readError(w, err)
 			return
 		}
-		changes = committedChanges(diff)
 	}
 	deletedFolders, err := browse.DeletedFolders(ctx, state.repo, target, changes)
 	if err != nil {
 		b.readError(w, err)
 		return
 	}
-	if generation != b.generation(state) {
+	// A fixed commit is immutable, so only the worktree can move while it is
+	// read; reporting a fixed commit as stale would discard a correct answer.
+	if target.Working && generation != b.generation(state) {
 		b.stale(w)
 		return
 	}
@@ -231,12 +321,12 @@ func (b *browser) tree(w http.ResponseWriter, r *http.Request, state *viewReposi
 		return
 	}
 	if !target.Working {
-		diff, err := state.committedDiff(r.Context(), target)
+		fixed, err := state.committedChanges(r.Context(), target)
 		if err != nil {
 			b.readError(w, err)
 			return
 		}
-		changes = committedChanges(diff)
+		changes = fixed
 	}
 	nodes, err := browse.ListTree(r.Context(), state.repo, target, dir, changes)
 	if err != nil {
@@ -389,24 +479,24 @@ func (b *browser) allowFile(w http.ResponseWriter, r *http.Request, state *viewR
 }
 
 func (s *viewRepository) committedDiff(ctx context.Context, target browse.Target) (browse.DiffResult, error) {
-	s.mu.Lock()
-	if s.fixedDiff.Files != nil && s.fixedOID == target.OID {
-		result := s.fixedDiff
-		s.mu.Unlock()
-		return result, nil
-	}
-	s.mu.Unlock()
-	result, err := browse.ReadDiff(ctx, s.repo, target, browse.FileRequest{Compare: gitread.Committed})
-	if err != nil {
-		return browse.DiffResult{}, err
-	}
-	s.mu.Lock()
-	s.fixedOID, s.fixedDiff = target.OID, result
-	s.mu.Unlock()
-	return result, nil
+	return s.fixedDiff.get(ctx, target.OID, func(ctx context.Context) (browse.DiffResult, error) {
+		return browse.ReadDiff(ctx, s.repo, target, browse.FileRequest{Compare: gitread.Committed})
+	})
 }
 
-func committedChanges(diff browse.DiffResult) []gitread.Change {
+func (s *viewRepository) committedChanges(ctx context.Context, target browse.Target) ([]gitread.Change, error) {
+	return s.fixedChanges.get(ctx, target.OID, func(ctx context.Context) ([]gitread.Change, error) {
+		// TODO(wire): switch to s.repo.CommitChanges(ctx, target.OID) so the
+		// change list is read without parsing the whole patch.
+		diff, err := s.committedDiff(ctx, target)
+		if err != nil {
+			return nil, err
+		}
+		return changesFromDiff(diff), nil
+	})
+}
+
+func changesFromDiff(diff browse.DiffResult) []gitread.Change {
 	changes := make([]gitread.Change, 0, len(diff.Files))
 	for _, file := range diff.Files {
 		changes = append(changes, gitread.Change{
