@@ -485,25 +485,12 @@ func (s *viewRepository) committedDiff(ctx context.Context, target browse.Target
 }
 
 func (s *viewRepository) committedChanges(ctx context.Context, target browse.Target) ([]gitread.Change, error) {
-	return s.fixedChanges.get(ctx, target.OID, func(ctx context.Context) ([]gitread.Change, error) {
-		// TODO(wire): switch to s.repo.CommitChanges(ctx, target.OID) so the
-		// change list is read without parsing the whole patch.
-		diff, err := s.committedDiff(ctx, target)
-		if err != nil {
-			return nil, err
-		}
-		return changesFromDiff(diff), nil
-	})
-}
-
-func changesFromDiff(diff browse.DiffResult) []gitread.Change {
-	changes := make([]gitread.Change, 0, len(diff.Files))
-	for _, file := range diff.Files {
-		changes = append(changes, gitread.Change{
-			Path: file.Path, OldPath: file.OldPath, Kind: file.Kind, Comparison: string(gitread.Committed),
-		})
+	if target.OID == "" {
+		return []gitread.Change{}, nil
 	}
-	return changes
+	return s.fixedChanges.get(ctx, target.OID, func(ctx context.Context) ([]gitread.Change, error) {
+		return s.repo.CommitChanges(ctx, target.OID)
+	})
 }
 
 func (b *browser) events(w http.ResponseWriter, r *http.Request, state *viewRepository) {
