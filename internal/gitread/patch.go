@@ -1,11 +1,19 @@
 package gitread
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"strings"
 )
+
+// ErrParentUnavailable reports that a commit records a parent commit that is
+// not present in the local object store. A shallow clone keeps the parent
+// header of its boundary commit while the parent object itself is absent, so
+// such a commit is not a root commit and its changes cannot be read without
+// fetching the missing parent.
+var ErrParentUnavailable = errors.New("gitread: parent commit is not available locally")
 
 // Comparison names the two versions a patch is read between. The values of the
 // worktree comparisons match the Comparison field of [Change].
@@ -119,6 +127,12 @@ func (repo Repository) commitPatch(ctx context.Context, oid string, paths []stri
 	}
 
 	parent, err := repo.FirstParent(ctx, oid)
+	if errors.Is(err, ErrParentUnavailable) {
+		// The first parent is missing, so the commit is a shallow boundary
+		// rather than a root commit. Reading it as a root commit would report
+		// every repository file as added by that commit.
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -129,30 +143,65 @@ func (repo Repository) commitPatch(ctx context.Context, oid string, paths []stri
 }
 
 // FirstParent returns the first parent of oid, or the empty string when oid is
-// a root commit. The parents come from rev-list because diff-tree given a
-// single merge commit prints no diff at all.
+// a true root commit. A recorded parent that is missing from the local object
+// store is reported as [ErrParentUnavailable] instead, because rev-list hides
+// such a parent: on a shallow clone rev-list --parents prints the boundary
+// commit without its parent even though the commit object records one. The
+// parent is therefore read from the commit header and then checked against the
+// local object store.
 func (repo Repository) FirstParent(ctx context.Context, oid string) (string, error) {
 	if !fullOID(oid) {
 		return "", fmt.Errorf("gitread: %q is not a full object ID", oid)
 	}
-	out, err := repo.Run(ctx, "rev-list", "--parents", "-n", "1", oid)
+	out, err := repo.Run(ctx, "cat-file", "-p", oid)
 	if err != nil {
 		return "", fmt.Errorf("gitread: patch: parents of %s: %w", oid, err)
 	}
-
-	line := strings.TrimSuffix(string(out), "\n")
-	if line == "" || strings.ContainsAny(line, "\r\n") {
-		return "", fmt.Errorf("gitread: patch: parents of %s: unexpected output %q", oid, out)
+	parent, err := parseCommitParent(out)
+	if err != nil {
+		return "", fmt.Errorf("gitread: patch: parents of %s: %w", oid, err)
 	}
-	fields := strings.Fields(line)
-	if len(fields) == 0 || !strings.EqualFold(fields[0], oid) {
-		return "", fmt.Errorf("gitread: patch: parents of %s: unexpected output %q", oid, out)
-	}
-	if len(fields) == 1 {
+	if parent == "" {
 		return "", nil
 	}
-	if !fullOID(fields[1]) {
-		return "", fmt.Errorf("gitread: patch: parents of %s: malformed parent %q", oid, fields[1])
+	// A parent that exists locally resolves to a commit; a missing one keeps
+	// the Git exit status and never becomes a root commit.
+	if _, err := repo.Run(ctx, "cat-file", "-e", parent+"^{commit}"); err != nil {
+		var cmdErr *CommandError
+		if errors.As(err, &cmdErr) {
+			return "", ErrParentUnavailable
+		}
+		return "", fmt.Errorf("gitread: patch: parent %s of %s: %w", parent, oid, err)
 	}
-	return fields[1], nil
+	return parent, nil
+}
+
+// parseCommitParent reads the first parent from the header of a raw commit
+// object. The header ends at the first blank line, so a parent named in the
+// message or in a signature is never read as the commit's parent.
+func parseCommitParent(out []byte) (string, error) {
+	header, _, terminated := bytes.Cut(out, []byte("\n\n"))
+	if !terminated {
+		return "", errors.New("commit object has no header terminator")
+	}
+	lines := strings.Split(string(header), "\n")
+	if tree, ok := strings.CutPrefix(lines[0], "tree "); !ok || !fullOID(tree) {
+		return "", fmt.Errorf("unexpected first commit header line %q", lines[0])
+	}
+	for _, line := range lines[1:] {
+		// Continuation lines of a multi-line header such as a signature start
+		// with a space and are not headers of their own.
+		if line == "" || line[0] == ' ' {
+			continue
+		}
+		value, ok := strings.CutPrefix(line, "parent ")
+		if !ok {
+			continue
+		}
+		if !fullOID(value) {
+			return "", fmt.Errorf("malformed parent %q", value)
+		}
+		return value, nil
+	}
+	return "", nil
 }
