@@ -306,6 +306,24 @@ func TestMonitorRescanRecoversLostRegistrations(t *testing.T) {
 	}
 }
 
+func TestMonitorDoesNotPublishBackendError(t *testing.T) {
+	repo := newWorktreeFixture(t)
+	m := newTestMonitor(t)
+	updates, cancel, err := m.Subscribe(repo.target())
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer cancel()
+
+	m.handleError(&os.PathError{Op: "lstat", Path: "_tmp_probe", Err: os.ErrNotExist})
+
+	select {
+	case update := <-updates:
+		t.Fatalf("backend error produced a subscriber update: %+v", update)
+	default:
+	}
+}
+
 func TestMonitorReportsIgnoreReadErrorWithGeneration(t *testing.T) {
 	repo := newWorktreeFixture(t)
 	m := newTestMonitor(t)

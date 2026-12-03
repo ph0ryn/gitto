@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -239,14 +240,14 @@ func (m *Monitor) record(ev fsnotify.Event) {
 }
 
 // handleError reacts to a watcher failure. An overflow means that events were
-// lost, so the scope is rescanned instead of forwarding the failure; any other
-// failure is reported without changing the generation.
+// lost, so the scope is rescanned. Other backend errors are logged because
+// they are shared across targets.
 func (m *Monitor) handleError(err error) {
 	if errors.Is(err, fsnotify.ErrEventOverflow) {
 		m.scheduleRescan()
 		return
 	}
-	m.fail(err)
+	log.Printf("gitto: filesystem watcher: %v", err)
 }
 
 // scheduleRescan marks a rescan for the next flush and coalesces it with the
@@ -539,18 +540,6 @@ func (m *Monitor) unsubscribe(key string, s *subscriber) {
 	if len(t.subs) == 0 {
 		m.releaseTargetLocked(t)
 		delete(m.targets, key)
-	}
-}
-
-// fail reports a watcher failure to every subscriber.
-func (m *Monitor) fail(err error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return
-	}
-	for _, t := range m.targets {
-		m.publishLocked(t, m.generations[t.key], err)
 	}
 }
 
