@@ -428,3 +428,27 @@ func TestFixedReadCancellation(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+func TestWatchEventOnlyExposesRegisteredFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"update", nil, ""},
+		{"diagnostic only", errors.New("lstat /private/repo"), ""},
+		{"registration failure", errors.Join(workspace.ErrWatchRegistration, errors.New("/private/repo")), "watch-unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			sendEvent(w, "generation", tc.err)
+			var event map[string]string
+			if err := json.Unmarshal([]byte(strings.TrimPrefix(w.Body.String(), "data: ")), &event); err != nil {
+				t.Fatal(err)
+			}
+			if event["generation"] != "generation" || event["error"] != tc.want {
+				t.Fatalf("event = %v, want generation and error %q", event, tc.want)
+			}
+		})
+	}
+}

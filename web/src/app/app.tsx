@@ -435,10 +435,14 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
     source.onmessage = (event: MessageEvent) => {
       try {
         const update = parseUpdateEvent(String(event.data));
-        setEventError(update.error ?? null);
+        setEventError(
+          update.error === "watch-unavailable"
+            ? "Automatic updates are unavailable. Reload the page to see the latest changes."
+            : null,
+        );
         if (!fixedCommitRef.current) refreshIfLoaded();
       } catch (error) {
-        setEventError(errorMessage(error));
+        console.error("Failed to read the workspace update", error);
       }
     };
 

@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -498,7 +500,8 @@ func (b *browser) events(w http.ResponseWriter, r *http.Request, state *viewRepo
 	updates, release, err := b.monitor.Subscribe(state.watch)
 	if err != nil {
 		w.Header().Set("Content-Type", "text/event-stream")
-		sendEvent(w, b.generation(state), err)
+		log.Printf("gitto: subscribe to filesystem updates: %v", err)
+		sendEvent(w, b.generation(state), workspace.ErrWatchRegistration)
 		return
 	}
 	defer release()
@@ -530,8 +533,8 @@ func (b *browser) events(w http.ResponseWriter, r *http.Request, state *viewRepo
 
 func sendEvent(w http.ResponseWriter, generation string, err error) {
 	event := map[string]string{"generation": generation}
-	if err != nil {
-		event["error"] = err.Error()
+	if errors.Is(err, workspace.ErrWatchRegistration) {
+		event["error"] = "watch-unavailable"
 	}
 	data, _ := json.Marshal(event)
 	_, _ = fmt.Fprintf(w, "data: %s\n\n", data)

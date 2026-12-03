@@ -38,6 +38,9 @@ type WatchTarget struct {
 	Bare      bool
 }
 
+// ErrWatchRegistration identifies an update whose watch coverage is incomplete.
+var ErrWatchRegistration = errors.New("workspace: incomplete watch registration")
+
 // Update reports that a watched target changed. Generation is the update
 // generation of the target; Err carries a watcher failure. A registration
 // failure reports the generation of the batch that found it, so the error and
@@ -422,7 +425,7 @@ func ignoredPath(root, dir string) (string, error) {
 func (m *Monitor) rewatchLocked(t *targetState, errs map[string]error) {
 	m.releaseTargetLocked(t)
 	if err := m.registerLocked(t); err != nil {
-		recordErr(errs, t.key, err)
+		recordErr(errs, t.key, fmt.Errorf("%w: %w", ErrWatchRegistration, err))
 	}
 }
 
@@ -503,7 +506,7 @@ func (m *Monitor) syncLocked(path string, affected map[string]*targetState, errs
 			continue
 		}
 		if err := m.addTreeLocked(t, path); err != nil {
-			recordErr(errs, t.key, err)
+			recordErr(errs, t.key, fmt.Errorf("%w: %w", ErrWatchRegistration, err))
 		}
 	}
 }
@@ -546,6 +549,9 @@ func (m *Monitor) unsubscribe(key string, s *subscriber) {
 // publishLocked hands the current generation and an optional error to the
 // subscribers of a target.
 func (m *Monitor) publishLocked(t *targetState, generation uint64, err error) {
+	if err != nil {
+		log.Printf("gitto: watch %s: %v", t.spec.Root, err)
+	}
 	update := Update{Generation: generation, Err: err}
 	for s := range t.subs {
 		s.send(update)
@@ -633,7 +639,7 @@ func (m *Monitor) removePathLocked(t *targetState, path string, errs map[string]
 		return
 	}
 	if errs == nil {
-		m.publishLocked(t, m.generations[t.key], err)
+		log.Printf("gitto: watch %s: %v", t.spec.Root, err)
 		return
 	}
 	recordErr(errs, t.key, err)

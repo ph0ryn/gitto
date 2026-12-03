@@ -3,6 +3,7 @@
 package workspace
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -34,8 +35,8 @@ func TestMonitorReportsRegistrationErrorWithGeneration(t *testing.T) {
 	// The registration error and the generation it happened at arrive as one
 	// update, so a newer update cannot hide the failure.
 	update := waitUpdate(t, updates, before+1)
-	if update.Err == nil {
-		t.Fatal("registration error was not reported with the generation")
+	if !errors.Is(update.Err, ErrWatchRegistration) {
+		t.Fatalf("watch error = %v, want a registration failure", update.Err)
 	}
 	if update.Generation != before+1 {
 		t.Fatalf("generation with registration error = %d, want %d", update.Generation, before+1)
