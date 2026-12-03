@@ -1,4 +1,4 @@
-// Package web embeds the frontend built by pnpm build.
+// Package web embeds the built frontend.
 package web
 
 import (

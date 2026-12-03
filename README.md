@@ -38,11 +38,11 @@ nix run github:ph0ryn/gitto -- .
 
 ### Build from source
 
-Go 1.25 以降、Node.js、pnpm を用意する（Nix を使う場合は `nix develop` で開発環境に入れる）。
+Git CLI、Go 1.25 以降、Bun を用意する。Bun のバージョンは `web/package.json` を参照。Nix を使う場合は `nix develop` で揃う。
 
 ```sh
-pnpm --dir web install --frozen-lockfile
-pnpm --dir web build
+bun install --cwd web --linker=isolated --frozen-lockfile
+bun run --cwd web --bun build
 go install ./cmd/gitto
 ```
 
@@ -85,9 +85,9 @@ gitto --stop
 リポジトリのルートから Web UI の検証・ビルドと Go のテストを実行する。
 
 ```sh
-pnpm --dir web check
-pnpm --dir web test --run
-pnpm --dir web build
+bun run --cwd web --bun check
+bun run --cwd web --bun test --run
+bun run --cwd web --bun build
 go test -race ./...
 ```
 

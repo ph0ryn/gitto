@@ -2,35 +2,38 @@
 
 ## 開発環境
 
-次のツールを用意する。Nix を使う場合は `nix develop` で揃う。
-
-- Git CLI
-- Go 1.25 以降
-- Node.js（CI では 24）
-- pnpm（バージョンは `web/package.json` の `packageManager` を参照）
+`nix develop` で Git CLI、Go、Bun が揃う。CI とリリースで使う Bun のバージョンは `web/package.json` に記載している。
 
 ## ビルドとテスト
 
-リポジトリのルートから実行する。`web/embed.go` が `web/dist` を埋め込むため、Go のテストやビルドの前に Web UI をビルドする。
+`nix develop` に入ってから、リポジトリのルートで実行する。`web/embed.go` が `web/dist` を埋め込むため、Go のテストやビルドの前に Web UI をビルドする。
 
 ```sh
-pnpm --dir web install --frozen-lockfile
-pnpm --dir web check
-pnpm --dir web test --run
-pnpm --dir web build
+bun install --cwd web --linker=isolated --frozen-lockfile
+bun run --cwd web --bun check
+bun run --cwd web --bun test --run
+bun run --cwd web --bun build
 go test -race ./...
 ```
 
 フロントエンドの開発サーバーを単体で起動する場合は次を実行する。
 
 ```sh
-pnpm --dir web dev
+bun run --cwd web --bun dev
 ```
 
 Nix 環境では flake のチェックも実行できる。
 
 ```sh
 nix flake check
+```
+
+## Web UI の依存関係の更新
+
+`bun add` などで `web/bun.lock` を更新したら、Nix ビルドで使う `web/bun.nix` を再生成する。
+
+```sh
+nix run --inputs-from . bun2nix -- -l web/bun.lock -o web/bun.nix
 ```
 
 ## ブラウザ E2E テスト
@@ -40,7 +43,7 @@ nix flake check
 ### セットアップ
 
 ```sh
-pnpm --dir e2e install --frozen-lockfile
+bun install --cwd e2e --frozen-lockfile
 ```
 
 ### オフラインのヘルパーテスト
@@ -48,7 +51,7 @@ pnpm --dir e2e install --frozen-lockfile
 ビルド済みバイナリやブラウザを使わずに、テスト用フィクスチャや CLI 契約のヘルパーを検証する。
 
 ```sh
-pnpm --dir e2e test
+bun run --cwd e2e test
 ```
 
 ### 実ブラウザでの実行
@@ -56,9 +59,9 @@ pnpm --dir e2e test
 Web UI を埋め込んだバイナリをビルドし、`GITTO_BIN` に指定して実行する。
 
 ```sh
-pnpm --dir web build
+bun run --cwd web --bun build
 go build -o /tmp/gitto-e2e ./cmd/gitto
-GITTO_BIN=/tmp/gitto-e2e pnpm --dir e2e test:e2e
+GITTO_BIN=/tmp/gitto-e2e bun run --cwd e2e test:e2e
 ```
 
 標準パスで Chrome / Chromium が見つからない場合は `GITTO_CHROME` で実行ファイルを明示する。
@@ -66,7 +69,7 @@ GITTO_BIN=/tmp/gitto-e2e pnpm --dir e2e test:e2e
 ```sh
 GITTO_BIN=/tmp/gitto-e2e \
 GITTO_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-pnpm --dir e2e test:e2e
+bun run --cwd e2e test:e2e
 ```
 
 実行時は空きポート（`GITTO_TEST_PORT`）と一時データディレクトリ（`GITTO_DATA_DIR`）を分離して使うため、普段利用している `gitto` デーモンやデータには影響しない。失敗時はスクリーンショットと実行ディレクトリのパスが出力される。

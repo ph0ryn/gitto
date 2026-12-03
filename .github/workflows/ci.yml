@@ -21,24 +21,21 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: oven-sh/setup-bun@v2
         with:
-          node-version: 24
-      - uses: pnpm/action-setup@v6
-        with:
-          package_json_file: web/package.json
+          bun-version-file: web/package.json
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - run: pnpm --dir web install --frozen-lockfile
-      - run: pnpm --dir web check
-      - run: pnpm --dir web test --run
-      - run: pnpm --dir web build
+      - run: bun install --cwd web --linker=isolated --frozen-lockfile
+      - run: bun run --cwd web --bun check
+      - run: bun run --cwd web --bun test --run
+      - run: bun run --cwd web --bun build
       - run: go test -race ./...
       - name: Browser E2E
         if: runner.os == 'Linux'
         run: |
-          pnpm --dir e2e install --frozen-lockfile
-          pnpm --dir e2e test
+          bun install --cwd e2e --frozen-lockfile
+          bun run --cwd e2e test
           go build -o "$RUNNER_TEMP/gitto" ./cmd/gitto
-          GITTO_BIN="$RUNNER_TEMP/gitto" pnpm --dir e2e test:e2e
+          GITTO_BIN="$RUNNER_TEMP/gitto" bun run --cwd e2e test:e2e

@@ -26,7 +26,6 @@ export default defineConfig({
     arrowParens: "always",
     bracketSpacing: true,
     endOfLine: "lf",
-    ignorePatterns: ["pnpm-lock.yaml"],
     insertFinalNewline: true,
     printWidth: 100,
     semi: true,

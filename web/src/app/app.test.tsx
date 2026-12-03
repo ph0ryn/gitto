@@ -161,10 +161,9 @@ describe("repository route", () => {
     render(<App createClient={() => client} />);
 
     expect(document.title).toBe("gitto");
-    const close = await screen.findByRole("button", { name: "Close repository" });
-    expect(document.title).toBe("sample-repo | gitto");
+    await waitFor(() => expect(document.title).toBe("sample-repo | gitto"));
 
-    await userEvent.setup().click(close);
+    await userEvent.setup().click(screen.getByRole("button", { name: "Close repository" }));
     expect(document.title).toBe("gitto");
   });
 

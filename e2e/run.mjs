@@ -1,8 +1,8 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * Browser E2E entry point.
  *
- *   GITTO_BIN=/absolute/path/to/gitto pnpm --dir e2e test:e2e
+ *   GITTO_BIN=/absolute/path/to/gitto bun run --cwd e2e test:e2e
  *
  * GITTO_BIN must be a binary built from this worktree that includes the web
  * assets and the authenticated --status/--stop commands. GITTO_CHROME

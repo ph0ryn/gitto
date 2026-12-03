@@ -1,7 +1,7 @@
 /**
  * Offline checks for the pieces the full browser scenario depends on.
  *
- *   pnpm --dir e2e test
+ *   bun run --cwd e2e test
  *
  * These run without GITTO_BIN and without the browser app, so fixture, URL
  * capture, port selection, Chrome resolution and daemon-safety behaviour can be

@@ -2,9 +2,18 @@
   description = "A read-only viewer for local Git repositories";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+  inputs.bun2nix = {
+    # https://github.com/nix-community/bun2nix/pull/110 adds Bun lockfile v2 support.
+    url = "github:Mic92/bun2nix/0456acb1b7394fc14c414b056aa889df5124943a";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      bun2nix,
+    }:
     let
       forAllSystems = nixpkgs.lib.genAttrs [
         "aarch64-darwin"
@@ -15,22 +24,20 @@
         pkgs:
         let
           version = "1.0.1";
+          bunTools = bun2nix.packages.${pkgs.stdenv.buildPlatform.system}.default;
           frontend = pkgs.stdenvNoCC.mkDerivation {
             pname = "gitto-frontend";
             inherit version;
             src = ./web;
-            pnpmDeps = pkgs.fetchPnpmDeps {
-              pname = "gitto-frontend";
-              src = ./web;
-              fetcherVersion = 5;
-              hash = "sha256-EhHENTwtrxqkKiJfUY1JZEU3Trt2emtATWm8tOhCZkA=";
-            };
-            nativeBuildInputs = with pkgs; [
-              nodejs
-              pnpm
-              pnpmConfigHook
-            ];
-            buildPhase = "pnpm build";
+            nativeBuildInputs = [ bunTools.hook ];
+            bunDeps = bunTools.fetchBunDeps { bunNix = ./web/bun.nix; };
+            bunInstallFlags = [
+              "--linker=isolated"
+              "--frozen-lockfile"
+              "--offline"
+            ]
+            ++ pkgs.lib.optional pkgs.stdenv.buildPlatform.isDarwin "--backend=symlink";
+            buildPhase = "bun run --bun build";
             installPhase = "cp -r dist $out";
           };
           gitto = pkgs.buildGoModule {
@@ -99,8 +106,8 @@
           web = gitto.frontend.overrideAttrs {
             doCheck = true;
             checkPhase = ''
-              pnpm check
-              pnpm test --run
+              bun run --bun check
+              bun run --bun test --run
             '';
           };
         }
@@ -116,8 +123,7 @@
             packages = with pkgs; [
               git
               go
-              nodejs
-              pnpm
+              bun
             ];
           };
         }
