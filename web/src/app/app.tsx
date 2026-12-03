@@ -620,6 +620,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
             onShowFile={openSearchFile}
           />
           <ChangesPane
+            deletedFolders={snapshot.view.deletedFolders}
             changes={snapshot.view.changes}
             working={snapshot.view.target.working}
             selectedPath={navigation.path}

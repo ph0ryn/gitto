@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/ph0ryn/gitto/internal/gitread"
@@ -55,6 +56,42 @@ func TestTreeCombinesWorktreeStates(t *testing.T) {
 	if !reflect.DeepEqual(fixed, wantFixed) {
 		t.Fatalf("fixed = %#v, want %#v", fixed, wantFixed)
 	}
+}
+
+func TestDeletedFolderWithUnchangedSibling(t *testing.T) {
+	ctx := context.Background()
+	isolateGitEnv(t)
+	dir := t.TempDir()
+	initRepository(t, dir)
+	commitFile(t, dir, "src/keep", "keep", "keep")
+	commitFile(t, dir, "src/old/file", "old", "old")
+	git(t, dir, "rm", "-r", "src/old")
+	repo := mustDiscover(t, dir)
+	status, err := repo.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkDeleted := func(target Target, changes []gitread.Change, want ...string) {
+		t.Helper()
+		got, err := DeletedFolders(ctx, repo, target, changes)
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("deleted folders = %v, %v; want %v", got, err, want)
+		}
+	}
+	checkDeleted(Target{Working: true}, status, "src/old")
+	nodes, err := ListTree(ctx, repo, Target{Working: true}, "src", status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 2 || nodes[0].Path != "src/old" || nodes[0].Change != "deleted" {
+		t.Fatalf("src children = %#v", nodes)
+	}
+	git(t, dir, "commit", "-m", "remove old folder")
+	head, err := repo.Head(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkDeleted(Target{OID: head.OID}, []gitread.Change{{Path: "src/old/file", Kind: "deleted", Comparison: "committed"}}, "src/old")
 }
 
 func newTreeFixture(t *testing.T) gitread.Repository {

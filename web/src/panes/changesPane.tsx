@@ -11,6 +11,7 @@ export type Change = {
 };
 
 export type ChangesPaneProps = {
+  deletedFolders?: readonly string[];
   changes: readonly Change[];
   working: boolean;
   selectedPath?: string;
@@ -100,7 +101,7 @@ function rowLabel(change: Change): string {
   return `${change.path} diff (${comparisonLabel(change)} · ${change.kind}${origin})`;
 }
 
-function changeTree(changes: readonly Change[]): ChangeNode[] {
+function changeTree(changes: readonly Change[], deletedFolders: readonly string[]): ChangeNode[] {
   const root: ChangeNode[] = [];
   const folders = new Map<string, ChangeFolder>();
   for (const change of changes) {
@@ -122,6 +123,10 @@ function changeTree(changes: readonly Change[]): ChangeNode[] {
     }
     children.push({ name: parts.at(-1) ?? change.path, change });
   }
+  for (const path of deletedFolders) {
+    const folder = folders.get(path);
+    if (folder) folder.state = "deleted";
+  }
   return compact(root);
 }
 
@@ -130,7 +135,11 @@ function compact(nodes: ChangeNode[]): ChangeNode[] {
     .map((node) => {
       if (!("children" in node)) return node;
       let { name, path, children } = node;
-      while (children.length === 1 && "children" in children[0]) {
+      while (
+        children.length === 1 &&
+        "children" in children[0] &&
+        node.state === children[0].state
+      ) {
         const child = children[0];
         name = `${name}/${child.name}`;
         path = child.path;
@@ -267,6 +276,7 @@ function EmptyState({ working }: { working: boolean }) {
 
 export function ChangesPane({
   changes,
+  deletedFolders = [],
   working,
   selectedPath,
   selectedComparison,
@@ -298,7 +308,7 @@ export function ChangesPane({
                   </span>
                 </summary>
                 <ChangeTree
-                  nodes={changeTree(group.changes)}
+                  nodes={changeTree(group.changes, deletedFolders)}
                   working={working}
                   selectedPath={selectedPath}
                   selectedComparison={selectedComparison}

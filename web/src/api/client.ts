@@ -55,6 +55,7 @@ export type Target = {
 export type Generation = string;
 
 export type ViewPayload = {
+  readonly deletedFolders?: readonly string[];
   readonly root: string;
   readonly name: string;
   readonly target: Target;

@@ -38,13 +38,14 @@ type viewRepository struct {
 }
 
 type overview struct {
-	Root       string           `json:"root"`
-	Name       string           `json:"name"`
-	Target     browse.Target    `json:"target"`
-	Refs       []gitread.Ref    `json:"refs"`
-	Changes    []gitread.Change `json:"changes"`
-	Generation string           `json:"generation"`
-	Version    string           `json:"version"`
+	DeletedFolders []string         `json:"deletedFolders,omitempty"`
+	Root           string           `json:"root"`
+	Name           string           `json:"name"`
+	Target         browse.Target    `json:"target"`
+	Refs           []gitread.Ref    `json:"refs"`
+	Changes        []gitread.Change `json:"changes"`
+	Generation     string           `json:"generation"`
+	Version        string           `json:"version"`
 }
 
 // NewBrowser creates the read-only, same-origin HTTP handler for a server run.
@@ -174,12 +175,18 @@ func (b *browser) view(w http.ResponseWriter, r *http.Request, state *viewReposi
 		}
 		changes = committedChanges(diff)
 	}
+	deletedFolders, err := browse.DeletedFolders(ctx, state.repo, target, changes)
+	if err != nil {
+		b.readError(w, err)
+		return
+	}
 	if generation != b.generation(state) {
 		b.stale(w)
 		return
 	}
 	data := overview{
-		Root: state.repo.Root, Name: filepath.Base(state.repo.Root), Target: target,
+		DeletedFolders: deletedFolders,
+		Root:           state.repo.Root, Name: filepath.Base(state.repo.Root), Target: target,
 		Refs: append([]gitread.Ref{}, refs...), Changes: append([]gitread.Change{}, changes...),
 		Generation: generation, Version: version.Current(),
 	}

@@ -104,6 +104,16 @@ describe("ChangesPane rows", () => {
     expect(screen.getByTitle("web/locks/old.lock")).toHaveAttribute("data-change", "deleted");
   });
 
+  it("keeps a deleted subfolder distinct from its surviving parent", () => {
+    renderPane({
+      changes: [{ path: "src/old/file", kind: "deleted", comparison: "staged" }],
+      deletedFolders: ["src/old"],
+    });
+
+    expect(screen.getByTitle("src")).toHaveAttribute("data-change", "modified");
+    expect(screen.getByTitle("src/old")).toHaveAttribute("data-change", "deleted");
+  });
+
   it("marks only the selected comparison side", () => {
     renderPane({ selectedPath: "src/main.ts", selectedComparison: "unstaged" });
 
