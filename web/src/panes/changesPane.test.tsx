@@ -91,6 +91,19 @@ describe("ChangesPane rows", () => {
     expect(folder.closest("details")?.querySelector("button")).not.toBeVisible();
   });
 
+  it("marks folders containing a deleted file as modified", () => {
+    renderPane({
+      changes: [
+        { path: "web/locks/old.lock", kind: "deleted", comparison: "staged" },
+        { path: "web/package.json", kind: "modified", comparison: "staged" },
+      ],
+    });
+
+    expect(screen.getByTitle("web")).toHaveAttribute("data-change", "modified");
+    expect(screen.getByTitle("web/locks")).toHaveAttribute("data-change", "modified");
+    expect(screen.getByTitle("web/locks/old.lock")).toHaveAttribute("data-change", "deleted");
+  });
+
   it("marks only the selected comparison side", () => {
     renderPane({ selectedPath: "src/main.ts", selectedComparison: "unstaged" });
 

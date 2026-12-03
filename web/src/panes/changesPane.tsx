@@ -105,7 +105,7 @@ function changeTree(changes: readonly Change[]): ChangeNode[] {
   const folders = new Map<string, ChangeFolder>();
   for (const change of changes) {
     const parts = change.path.split("/");
-    const state = changeState(change.kind);
+    const state = change.kind === "deleted" ? "modified" : changeState(change.kind);
     let children = root;
     let path = "";
     for (const name of parts.slice(0, -1)) {

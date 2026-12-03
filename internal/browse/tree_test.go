@@ -33,6 +33,7 @@ func TestTreeCombinesWorktreeStates(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantChildren := []Node{
+		{Path: "src/deleted.txt", Name: "deleted.txt", Kind: "blob", Change: "deleted"},
 		{Path: "src/new.txt", Name: "new.txt", Kind: "blob", Change: "untracked"},
 		{Path: "src/partial.txt", Name: "partial.txt", Kind: "blob", Change: "modified"},
 	}
@@ -47,7 +48,10 @@ func TestTreeCombinesWorktreeStates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantFixed := []Node{{Path: "src/partial.txt", Name: "partial.txt", Kind: "blob"}}
+	wantFixed := []Node{
+		{Path: "src/deleted.txt", Name: "deleted.txt", Kind: "blob"},
+		{Path: "src/partial.txt", Name: "partial.txt", Kind: "blob"},
+	}
 	if !reflect.DeepEqual(fixed, wantFixed) {
 		t.Fatalf("fixed = %#v, want %#v", fixed, wantFixed)
 	}
@@ -60,6 +64,7 @@ func newTreeFixture(t *testing.T) gitread.Repository {
 	initRepository(t, dir)
 	commitFile(t, dir, "src/partial.txt", "HEAD\n", "first")
 	commitFile(t, dir, "deleted.txt", "deleted\n", "second")
+	commitFile(t, dir, "src/deleted.txt", "deleted\n", "third")
 	write := func(path, content string) {
 		t.Helper()
 		if err := os.WriteFile(filepath.Join(dir, path), []byte(content), 0o644); err != nil {
@@ -71,6 +76,9 @@ func newTreeFixture(t *testing.T) gitread.Repository {
 	write("src/partial.txt", "disk\n")
 	write("src/new.txt", "untracked\n")
 	if err := os.Remove(filepath.Join(dir, "deleted.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "src/deleted.txt")); err != nil {
 		t.Fatal(err)
 	}
 	return mustDiscover(t, dir)

@@ -75,8 +75,12 @@ func ListTree(ctx context.Context, repo gitread.Repository, target Target, dir s
 			children = append(children, file)
 			continue
 		}
+		folderChange := file.Change
+		if folderChange == "deleted" {
+			folderChange = "modified"
+		}
 		folder := folders[name]
-		folder = Node{Path: prefix + name, Name: name, Kind: "tree", Change: strongerChange(folder.Change, file.Change)}
+		folder = Node{Path: prefix + name, Name: name, Kind: "tree", Change: strongerChange(folder.Change, folderChange)}
 		folders[name] = folder
 	}
 	for _, folder := range folders {
