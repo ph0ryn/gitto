@@ -401,6 +401,31 @@ summary.tree-row::-webkit-details-marker {
   color: var(--muted);
   font-size: 11px;
 }
+.tree-error {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: baseline;
+  padding: 2px 8px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.tree-error-message {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.tree-error button {
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--sidebar);
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+}
+.tree-error button:hover {
+  background: var(--hover);
+}
 .tree-row:hover:not(.is-selected),
 .change-item:hover,
 .commit-row:hover:not(.is-selected) {

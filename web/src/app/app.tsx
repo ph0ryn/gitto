@@ -6,13 +6,14 @@
  * live in `/w/{id}?…`. Expansion and scroll position stay in this component, so
  * an automatic refresh can replace the content without moving the tab.
  *
- * A refresh is one transaction. It reads /view first, then the expanded trees
- * and the Viewer content with the OID and generation of that overview, and only
- * then replaces what is on screen. A slow response for an older selection is
- * aborted, and a 409 means the generation was read between two worktree updates,
- * so /view is read again and the subordinate reads are retried a bounded number
- * of times. While a refresh fails, the last successful view stays visible and
- * the failure is shown inline.
+ * A refresh reads /view first, then the expanded trees, and commits both at
+ * once so Files and Changes render without waiting for the Viewer. The Viewer
+ * content of the same target and selection is read in its own lifecycle: a slow
+ * response for an older selection is aborted, and a whole commit diff already
+ * on screen is reused while the resolved commit stays the same. A 409 means the
+ * generation was read between two worktree updates, so /view is read again and
+ * the read is retried a bounded number of times. While a refresh fails, the last
+ * successful view stays visible and the failure is shown inline.
  *
  * User navigation pushes a history entry; resolving an expression to its commit
  * and normalising a comparison replace the current one. The update stream
@@ -56,6 +57,7 @@ import type {
   Ref,
   SearchResult,
   Side,
+  TargetParams,
   ViewPayload,
 } from "../api/client";
 import type { Change } from "../panes/changesPane";
@@ -131,13 +133,28 @@ type ViewerData =
   | { readonly kind: "diff"; readonly diff: DiffResult }
   | { readonly kind: "search"; readonly search: SearchResult };
 
-/** The last successful read: overview, selection, trees and Viewer content. */
+const NO_VIEWER: ViewerData = { kind: "none" };
+
+/** The last successful read: overview, selection and the expanded trees. */
 type Snapshot = {
   readonly view: ViewPayload;
   readonly selection: Selection;
   readonly trees: ReadonlyMap<string, readonly FileNode[]>;
-  readonly viewer: ViewerData;
+  /** Directories whose read failed, so the tree can offer a retry. */
+  readonly treeErrors: ReadonlyMap<string, string>;
 };
+
+/** The last successful Viewer read and the key of what it shows. */
+type ViewerState = {
+  readonly key: string;
+  readonly selection: Selection;
+  readonly data: ViewerData;
+};
+
+/** One directory read: its entries, or the failure that keeps it out of the tree. */
+type TreeRead =
+  | { readonly dir: string; readonly nodes: readonly FileNode[] }
+  | { readonly dir: string; readonly error: string };
 
 type HistoryState = {
   readonly commits: readonly HistoryCommit[];
@@ -167,6 +184,8 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
   const [eventError, setEventError] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
+  const [viewer, setViewer] = useState<ViewerState | null>(null);
+  const [viewerLoading, setViewerLoading] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
   const [connection, setConnection] = useState<"open" | "reconnecting">("open");
   const [history, setHistory] = useState<HistoryState>({
@@ -178,8 +197,11 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
   const workspaceRef = useRef<HTMLDivElement>(null);
   const lastSnapshotRef = useRef<Snapshot | null>(null);
   const expandedRef = useRef<ReadonlySet<string>>(expanded);
+  const viewerRef = useRef<ViewerState | null>(null);
+  const viewerControllerRef = useRef<AbortController | null>(null);
   const skipRef = useRef<{ readonly key: string; readonly token: number } | null>(null);
   const historyOidRef = useRef<string | undefined>(undefined);
+  const fixedCommitRef = useRef(false);
 
   const selection = "selection" in urlState ? urlState.selection : undefined;
   const revisionPicker = "revisionPicker" in urlState && urlState.revisionPicker === true;
@@ -211,8 +233,51 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
     if (lastSnapshotRef.current !== null) refresh();
   }, [refresh]);
 
-  // Read the overview, then the trees and the Viewer content of the same target,
-  // and commit them together. A stale generation reloads /view and retries.
+  // Read the Viewer content that belongs to a committed snapshot. Files and
+  // Changes are already on screen, so a slow or failing read only affects the
+  // Viewer. A read for an older selection is aborted, and a whole commit diff
+  // already on screen is reused while the resolved commit and selection agree.
+  const loadViewer = useCallback(
+    (next: Snapshot) => {
+      const target = targetParams(next.view);
+      const key = viewerKey(next.selection, next.view);
+      const previous = viewerRef.current;
+      const reuseDiff =
+        !target.working &&
+        next.selection.path === undefined &&
+        previous !== null &&
+        previous.key === key &&
+        previous.data.kind === "diff";
+      if (reuseDiff) return;
+
+      viewerControllerRef.current?.abort();
+      const controller = new AbortController();
+      viewerControllerRef.current = controller;
+      setViewerLoading(true);
+      void (async () => {
+        try {
+          const data = await readViewer(client, next.selection, next.view, controller.signal);
+          if (controller.signal.aborted) return;
+          viewerRef.current = { key, selection: next.selection, data };
+          setViewer(viewerRef.current);
+          setViewerLoading(false);
+        } catch (error) {
+          if (controller.signal.aborted || isAbort(error)) return;
+          setViewerLoading(false);
+          if (isStale(error)) {
+            refresh();
+            return;
+          }
+          setRefreshError(errorMessage(error));
+        }
+      })();
+    },
+    [client, refresh],
+  );
+
+  // Read the overview and the expanded trees of the same target, and commit
+  // them together so Files and Changes do not wait for the Viewer. A stale
+  // generation reloads /view and retries the trees.
   useEffect(() => {
     if (selection === undefined) return;
     const skip = skipRef.current;
@@ -233,7 +298,6 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
           selection,
           directories,
           revisionPicker,
-          lastSnapshotRef.current,
           controller.signal,
         );
         if (cancelled) return;
@@ -241,6 +305,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
         setSnapshot(result);
         setInitialError(null);
         setRefreshError(null);
+        loadViewer(result);
         if (selectionKey(result.selection) !== selectionKey(selection)) {
           // Normalisation is not a user navigation: keep one history entry.
           window.history.replaceState(null, "", workspaceUrl(workspaceId, result.selection));
@@ -258,14 +323,17 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
       cancelled = true;
       controller.abort();
     };
-  }, [client, refreshToken, revisionPicker, selection, workspaceId]);
+  }, [client, loadViewer, refreshToken, revisionPicker, selection, workspaceId]);
 
   // Directories are read as the tree is opened. A refresh can commit a tree set
   // that was captured before a folder was expanded, so any still-missing folder
-  // is read here with the current target.
+  // is read here with the current target. A failed read stays recorded until the
+  // folder is toggled or retried, so the tree never shows Loading… forever.
   useEffect(() => {
     if (snapshot === null) return;
-    const missing = [...expanded].filter((dir) => !snapshot.trees.has(dir));
+    const missing = [...expanded].filter(
+      (dir) => !snapshot.trees.has(dir) && !snapshot.treeErrors.has(dir),
+    );
     if (missing.length === 0) return;
 
     const controller = new AbortController();
@@ -273,18 +341,23 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
     const generation = snapshot.view.generation;
     void (async () => {
       try {
-        const entries = await Promise.all(
-          missing.map(async (dir) => {
-            const payload = await client.tree({ ...target, dir }, controller.signal);
-            return [dir, payload.nodes ?? []] as const;
-          }),
+        const reads = await Promise.all(
+          missing.map((dir) => readTree(client, target, dir, controller.signal)),
         );
         if (controller.signal.aborted) return;
         setSnapshot((current) => {
           if (current === null || current.view.generation !== generation) return current;
           const trees = new Map(current.trees);
-          for (const [dir, nodes] of entries) trees.set(dir, nodes);
-          return { ...current, trees };
+          const treeErrors = new Map(current.treeErrors);
+          for (const read of reads) {
+            if ("error" in read) {
+              treeErrors.set(read.dir, read.error);
+              continue;
+            }
+            trees.set(read.dir, read.nodes);
+            treeErrors.delete(read.dir);
+          }
+          return { ...current, trees, treeErrors };
         });
       } catch (error) {
         if (controller.signal.aborted || isAbort(error)) return;
@@ -338,6 +411,12 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
     };
   }, [client, historyRequestOid]);
 
+  // A worktree update cannot change a fixed commit, so its tree, changes and
+  // diff stay as they are while one is selected.
+  useEffect(() => {
+    fixedCommitRef.current = (selection ?? snapshot?.selection)?.revision.kind === "commit";
+  }, [selection, snapshot]);
+
   // Update stream: a new generation refreshes, a broken connection shows the
   // reconnect banner, and reopening the stream refreshes what was missed.
   useEffect(() => {
@@ -357,7 +436,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
       try {
         const update = parseUpdateEvent(String(event.data));
         setEventError(update.error ?? null);
-        refreshIfLoaded();
+        if (!fixedCommitRef.current) refreshIfLoaded();
       } catch (error) {
         setEventError(errorMessage(error));
       }
@@ -402,6 +481,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
   }
 
   function toggleDirectory(path: string) {
+    clearTreeError(path);
     setExpanded((current) => {
       const next = new Set(current);
       if (next.has(path)) next.delete(path);
@@ -410,9 +490,23 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
     });
   }
 
+  function retryDirectory(path: string) {
+    clearTreeError(path);
+    refresh();
+  }
+
+  function clearTreeError(path: string) {
+    setSnapshot((current) => {
+      if (current === null || !current.treeErrors.has(path)) return current;
+      const treeErrors = new Map(current.treeErrors);
+      treeErrors.delete(path);
+      return { ...current, treeErrors };
+    });
+  }
+
   function revealViewer() {
-    const viewer = workspaceRef.current?.querySelector<HTMLElement>(".viewer-column");
-    viewer?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    const column = workspaceRef.current?.querySelector<HTMLElement>(".viewer-column");
+    column?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }
 
   // Navigation below is based on the last committed selection: the panes show
@@ -420,6 +514,9 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
   const current = snapshot?.selection;
   const view = snapshot?.view;
   const working = view?.target.working ?? true;
+  // The Viewer keeps the last successful content of the committed selection
+  // while a read for it is in flight, and shows nothing that belongs elsewhere.
+  const viewerData = current === undefined ? NO_VIEWER : visibleViewer(viewer, current);
 
   function selectRevision(value: string) {
     const revision = revisionOf(value);
@@ -472,7 +569,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
     if (current === undefined) return;
     expand(parentDirectories(path));
     const compare = current.compare ?? defaultCompare(working);
-    const diff = snapshot?.viewer.kind === "diff" ? snapshot.viewer.diff : undefined;
+    const diff = viewerData.kind === "diff" ? viewerData.diff : undefined;
     const oldPath = current.oldPath ?? diff?.files.find((file) => file.path === path)?.oldPath;
     navigate(fileSelection(current, path, compare, { line, side, oldPath }));
     revealViewer();
@@ -565,7 +662,6 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
   // Controls follow the URL immediately; the Viewer keeps showing the last
   // successful content until the matching refresh is committed.
   const navigation = selection ?? committed;
-  const viewer = snapshot.viewer;
   const notice = eventError ?? historyError;
 
   return (
@@ -589,29 +685,31 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
             selectedPath={navigation.path}
             expanded={expanded}
             directories={snapshot.trees}
+            errors={snapshot.treeErrors}
             onRevision={selectRevision}
             onToggle={toggleDirectory}
+            onRetry={retryDirectory}
             onFile={openFile}
             onClose={onClose}
           />
           <ViewerPane
-            path={viewer.kind === "search" ? undefined : committed.path}
+            path={viewerData.kind === "search" ? undefined : committed.path}
             heading={
-              viewer.kind === "search"
+              viewerData.kind === "search"
                 ? "Search results"
-                : viewer.kind === "diff" &&
+                : viewerData.kind === "diff" &&
                     !snapshot.view.target.working &&
                     snapshot.view.target.oid
                   ? `${shortOid(snapshot.view.target.oid)} changes`
                   : undefined
             }
             view={committed.view ?? ""}
-            content={viewer.kind === "file" ? viewer.content : undefined}
-            diff={viewer.kind === "diff" ? viewer.diff : undefined}
-            search={viewer.kind === "search" ? viewer.search : undefined}
+            content={viewerData.kind === "file" ? viewerData.content : undefined}
+            diff={viewerData.kind === "diff" ? viewerData.diff : undefined}
+            search={viewerData.kind === "search" ? viewerData.search : undefined}
             query={committed.query ?? ""}
             line={committed.line}
-            loading={false}
+            loading={viewerLoading}
             error={refreshError ?? undefined}
             onClose={closeViewer}
             onSearch={startSearch}
@@ -650,12 +748,12 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
               |
             </span>
             <span className="repo-revision">{revisionText(committed.revision, snapshot.view)}</span>
-            {viewer.kind === "file" && (
+            {viewerData.kind === "file" && (
               <>
                 <span className="footer-separator" aria-hidden="true">
                   |
                 </span>
-                <span className="repo-size">{formatBytes(viewer.content.size)}</span>
+                <span className="repo-size">{formatBytes(viewerData.content.size)}</span>
               </>
             )}
           </div>
@@ -682,16 +780,15 @@ function formatBytes(size: number): string {
 }
 
 /**
- * One transaction: the overview of the selection, then every expanded tree and
- * the Viewer content with the same OID and generation. A stale generation makes
- * the whole transaction start again, so a partly updated display is impossible.
+ * The overview of the selection, then every expanded tree with the same OID and
+ * generation. A tree that fails is recorded for its folder, so the rest of the
+ * overview still renders; a stale generation makes the whole read start again.
  */
 async function loadSnapshot(
   client: ApiClient,
   selection: Selection,
   directories: readonly string[],
   revisionPicker: boolean,
-  previous: Snapshot | null,
   signal: AbortSignal,
 ): Promise<Snapshot> {
   for (let attempt = 0; ; attempt++) {
@@ -700,30 +797,55 @@ async function loadSnapshot(
       const view = normalizeView(payload);
       const adjusted = adjustSelection(selection, view, revisionPicker);
       const target = targetParams(view);
-      // The overview still resolves moving refs. A whole commit diff already
-      // on screen can be reused when the resolved commit and selection agree.
-      const reuseDiff =
-        !target.working &&
-        adjusted.path === undefined &&
-        previous?.viewer.kind === "diff" &&
-        !previous.view.target.working &&
-        previous.view.target.oid === target.oid &&
-        selectionKey(previous.selection) === selectionKey(adjusted);
-      const [treeEntries, viewer] = await Promise.all([
-        Promise.all(
-          directories.map(async (dir) => {
-            const tree = await client.tree({ ...target, dir }, signal);
-            return [dir, tree.nodes ?? []] as const;
-          }),
-        ),
-        reuseDiff ? previous.viewer : readViewer(client, adjusted, view, signal),
-      ]);
-      return { view, selection: adjusted, trees: new Map(treeEntries), viewer };
+      const reads = await Promise.all(
+        directories.map((dir) => readTree(client, target, dir, signal)),
+      );
+      const trees = new Map<string, readonly FileNode[]>();
+      const treeErrors = new Map<string, string>();
+      for (const read of reads) {
+        if ("error" in read) {
+          treeErrors.set(read.dir, read.error);
+          continue;
+        }
+        trees.set(read.dir, read.nodes);
+      }
+      return { view, selection: adjusted, trees, treeErrors };
     } catch (error) {
       if (isStale(error) && attempt + 1 < STALE_ATTEMPTS) continue;
       throw error;
     }
   }
+}
+
+/**
+ * Read one directory. A stale or cancelled read aborts the whole refresh, while
+ * any other failure stays with its folder so the rest of the tree still shows.
+ */
+async function readTree(
+  client: ApiClient,
+  target: TargetParams,
+  dir: string,
+  signal: AbortSignal,
+): Promise<TreeRead> {
+  try {
+    const tree = await client.tree({ ...target, dir }, signal);
+    return { dir, nodes: tree.nodes ?? [] };
+  } catch (error) {
+    if (isAbort(error) || isStale(error)) throw error;
+    return { dir, error: errorMessage(error) };
+  }
+}
+
+/** What one Viewer read shows: the selection and the content it resolves to. */
+function viewerKey(selection: Selection, view: ViewPayload): string {
+  const target = targetParams(view);
+  return `${selectionKey(selection)}|${target.working ? view.generation : target.oid}`;
+}
+
+/** The content read for a selection; anything else must not be shown for it. */
+function visibleViewer(state: ViewerState | null, selection: Selection): ViewerData {
+  if (state === null) return NO_VIEWER;
+  return selectionKey(state.selection) === selectionKey(selection) ? state.data : NO_VIEWER;
 }
 
 /** Arrays may be null while the server integration is still in progress. */

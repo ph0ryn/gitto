@@ -362,6 +362,62 @@ describe("browsing", () => {
     });
     expect(new URLSearchParams(window.location.search).get("oldPath")).toBe("src/old.ts");
   });
+
+  it("replaces Loading… with the error and a retry when a folder read fails", async () => {
+    setLocation(`${WORKSPACE}?rev=HEAD`);
+    const { client, tree } = harness();
+    render(<App createClient={() => client} />);
+
+    expect(await screen.findByRole("button", { name: "README.md" })).toBeInTheDocument();
+    const files = screen.getByRole("complementary", { name: "File tree" });
+    tree.mockRejectedValue(new Error("tree read failed"));
+    await userEvent.setup().click(within(files).getByRole("button", { name: "src" }));
+
+    expect(await within(files).findByRole("alert")).toHaveTextContent("tree read failed");
+    expect(within(files).queryByText("Loading…")).not.toBeInTheDocument();
+
+    tree.mockImplementation(async ({ dir }) => ({
+      nodes: dir === "" ? rootNodes : dir === "src" ? srcNodes : [],
+    }));
+    await userEvent.setup().click(within(files).getByRole("button", { name: "Retry" }));
+
+    expect(await within(files).findByRole("button", { name: "main.ts" })).toBeInTheDocument();
+    expect(within(files).queryByRole("alert")).not.toBeInTheDocument();
+    expect(within(files).queryByText("Loading…")).not.toBeInTheDocument();
+  });
+});
+
+describe("progressive loading", () => {
+  it("shows Files and Changes before a slow whole commit diff arrives", async () => {
+    setLocation(`${WORKSPACE}?rev=commit:${OTHER}&view=diff&compare=committed`);
+    const { client, view, diff } = harness();
+    view.mockResolvedValue(
+      fixedView({
+        changes: [{ path: "src/main.ts", kind: "modified", comparison: "committed" }],
+      }),
+    );
+    const slow = deferred<DiffResult>();
+    diff.mockImplementation(async () => slow.promise);
+    render(<App createClient={() => client} />);
+
+    expect(await screen.findByRole("button", { name: "README.md" })).toBeInTheDocument();
+    const changes = screen.getByRole("complementary", { name: "Changed files" });
+    expect(within(changes).getByRole("button", { name: /src\/main\.ts/ })).toBeInTheDocument();
+
+    const viewer = screen.getByRole("region", { name: "Repository content" });
+    expect(viewer).toHaveAttribute("aria-busy", "true");
+    expect(within(viewer).getByRole("status")).toHaveTextContent("Loading…");
+    expect(within(viewer).queryByText("1 file")).not.toBeInTheDocument();
+
+    await act(async () => slow.resolve(renameDiff()));
+
+    expect(await within(viewer).findByText("1 file")).toBeInTheDocument();
+    expect(within(viewer).getByRole("row", { name: "Deleted line 2" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Repository content" })).toHaveAttribute(
+      "aria-busy",
+      "false",
+    );
+  });
 });
 
 describe("revision selection", () => {
@@ -557,6 +613,39 @@ describe("refresh and connection", () => {
       ),
     );
     await waitFor(() => expect(view.mock.calls.length).toBeGreaterThan(afterOpen));
+  });
+
+  it("leaves a fixed commit alone when the worktree changes", async () => {
+    setLocation(`${WORKSPACE}?rev=commit:${OTHER}&view=diff&compare=committed`);
+    const { client, view, diff } = harness();
+    const source = new FakeSource();
+    view.mockResolvedValue(fixedView());
+    render(
+      <App createClient={() => client} createSource={() => source as unknown as EventSource} />,
+    );
+    expect(await screen.findByRole("row", { name: "Deleted line 2" })).toBeInTheDocument();
+
+    const slow = deferred<ViewPayload>();
+    view.mockImplementationOnce(async () => slow.promise);
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() => expect(view).toHaveBeenCalledTimes(2));
+    const inFlight = view.mock.calls[1][1];
+
+    await act(async () =>
+      source.onmessage?.(
+        new MessageEvent("message", { data: JSON.stringify({ generation: "srv/3" }) }),
+      ),
+    );
+
+    expect(view).toHaveBeenCalledTimes(2);
+    expect(inFlight?.aborted).toBe(false);
+    expect(diff).toHaveBeenCalledTimes(1);
+
+    await act(async () => slow.resolve(fixedView({ generation: "srv/3" })));
+    expect(await screen.findByRole("row", { name: "Deleted line 2" })).toBeInTheDocument();
+    expect(diff).toHaveBeenCalledTimes(1);
   });
 });
 

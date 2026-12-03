@@ -16,15 +16,17 @@ export type FilesPaneProps = {
   selectedPath?: string;
   expanded: ReadonlySet<string>;
   directories: ReadonlyMap<string, readonly FileNode[]>;
+  errors: ReadonlyMap<string, string>;
   onRevision: (value: string) => void;
   onToggle: (path: string) => void;
+  onRetry: (path: string) => void;
   onFile: (path: string) => void;
   onClose: () => void;
 };
 
 type TreeProps = Pick<
   FilesPaneProps,
-  "selectedPath" | "expanded" | "directories" | "onToggle" | "onFile"
+  "selectedPath" | "expanded" | "directories" | "errors" | "onToggle" | "onRetry" | "onFile"
 >;
 
 function BranchIcon() {
@@ -71,7 +73,18 @@ export function TreeChevron({ expanded }: { expanded?: boolean }) {
 
 function TreeLevel({ path, depth, ...tree }: TreeProps & { path: string; depth: number }) {
   const entries = tree.directories.get(path);
-  if (!entries) return <p className="tree-loading">Loading…</p>;
+  if (!entries) {
+    const error = tree.errors.get(path);
+    if (error === undefined) return <p className="tree-loading">Loading…</p>;
+    return (
+      <div className="tree-error" role="alert">
+        <p className="tree-error-message">{error}</p>
+        <button type="button" onClick={() => tree.onRetry(path)}>
+          Retry
+        </button>
+      </div>
+    );
+  }
   return (
     <ul className="tree-list">
       {entries.map((entry) => (
@@ -87,7 +100,9 @@ function TreeNode({
   selectedPath,
   expanded,
   directories,
+  errors,
   onToggle,
+  onRetry,
   onFile,
 }: TreeProps & { entry: FileNode; depth: number }) {
   const folder = entry.kind === "tree";
@@ -128,7 +143,9 @@ function TreeNode({
             selectedPath={selectedPath}
             expanded={expanded}
             directories={directories}
+            errors={errors}
             onToggle={onToggle}
+            onRetry={onRetry}
             onFile={onFile}
           />
         </div>
@@ -144,8 +161,10 @@ export function FilesPane({
   selectedPath,
   expanded,
   directories,
+  errors,
   onRevision,
   onToggle,
+  onRetry,
   onFile,
   onClose,
 }: FilesPaneProps) {
@@ -184,7 +203,9 @@ export function FilesPane({
           selectedPath={selectedPath}
           expanded={expanded}
           directories={directories}
+          errors={errors}
           onToggle={onToggle}
+          onRetry={onRetry}
           onFile={onFile}
         />
       </div>

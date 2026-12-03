@@ -33,8 +33,10 @@ function props(overrides: Partial<FilesPaneProps> = {}): FilesPaneProps {
       ["", root],
       ["src", src],
     ]),
+    errors: new Map<string, string>(),
     onRevision: vi.fn(),
     onToggle: vi.fn(),
+    onRetry: vi.fn(),
     onFile: vi.fn(),
     onClose: vi.fn(),
     ...overrides,
@@ -144,5 +146,20 @@ describe("FilesPane tree", () => {
 
     expect(screen.getByText("Loading…")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "main.ts" })).not.toBeInTheDocument();
+  });
+
+  it("replaces the loading state with the error and a retry of that folder", async () => {
+    const onRetry = vi.fn();
+    renderPane({
+      expanded: new Set(["src"]),
+      directories: new Map([["", root]]),
+      errors: new Map([["src", "tree read failed"]]),
+      onRetry,
+    });
+
+    expect(screen.queryByText("Loading…")).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("tree read failed");
+    await userEvent.setup().click(screen.getByRole("button", { name: "Retry" }));
+    expect(onRetry).toHaveBeenCalledWith("src");
   });
 });
