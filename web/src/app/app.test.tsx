@@ -20,7 +20,7 @@ import type {
   TreeQuery,
   ViewPayload,
 } from "../api/client";
-import type { Change } from "../panes/changesPane";
+import type { Change, ChangeStats } from "../panes/changesPane";
 import type { FileNode } from "../panes/filesPane";
 import type { HistoryCommit } from "../panes/historyPane";
 
@@ -118,7 +118,15 @@ function harness() {
   diff.mockImplementation(async () => ({ files: renameDiff().files }));
   search.mockImplementation(async () => ({ files: [], truncated: false }));
 
-  const client: ApiClient = { view, tree, history, file, diff, search };
+  const client: ApiClient = {
+    view,
+    tree,
+    history,
+    file,
+    diff,
+    search,
+    changeStats: async () => ({}),
+  };
   return { client, view, tree, history, file, diff, search };
 }
 
@@ -154,6 +162,49 @@ function deferred<T>() {
 }
 
 describe("repository route", () => {
+  it("shows file counts, group line totals, and the overall line total", async () => {
+    setLocation(WORKSPACE);
+    const { client, view } = harness();
+    view.mockResolvedValue(
+      workingView({
+        changes: [
+          ...tracked,
+          { path: "src/main.ts", kind: "modified", comparison: "unstaged" },
+          { path: "notes.txt", kind: "untracked", comparison: "untracked" },
+          { path: "image.bin", kind: "untracked", comparison: "untracked" },
+        ],
+      }),
+    );
+    const stats = deferred<ChangeStats>();
+    const readStats = vi.fn(() => stats.promise);
+    render(<App createClient={() => ({ ...client, changeStats: readStats })} />);
+
+    const pane = await screen.findByRole("complementary", { name: "Changed files" });
+    const rows = within(pane).getAllByRole("button", { name: /^src\/main\.ts diff/ });
+    const heading = within(pane).getByRole("heading", { name: "Changes" }).parentElement!;
+    expect(within(heading).getByText("3")).toBeVisible();
+    await act(async () =>
+      stats.resolve({
+        staged: { "src/main.ts": { additions: 1, deletions: 3 } },
+        unstaged: { "src/main.ts": { additions: 4, deletions: 2 } },
+        untracked: {
+          "notes.txt": { additions: 6, deletions: 0 },
+          "image.bin": { additions: 0, deletions: 0, binary: true },
+        },
+      }),
+    );
+
+    expect(within(rows[0]).getByText("+ 1")).toBeVisible();
+    expect(within(rows[1]).getByText("− 2")).toBeVisible();
+    expect(within(heading).getByText("+ 11")).toBeVisible();
+    expect(within(heading).getByText("− 5")).toBeVisible();
+    const trackedSummary = within(pane).getByText("Tracked").closest("summary")!;
+    await userEvent.setup().click(trackedSummary);
+    expect(within(trackedSummary).getByText("+ 5")).toBeVisible();
+    expect(within(pane).getByText("Untracked").closest("summary")).toHaveTextContent("+ 6");
+    expect(within(pane).getByText("Binary")).toBeVisible();
+  });
+
   it("marks the checked out branch separately from the selected revision", async () => {
     setLocation(WORKSPACE);
     const user = userEvent.setup();

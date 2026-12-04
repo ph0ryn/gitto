@@ -37,6 +37,7 @@ type viewRepository struct {
 	live         *overview
 	fixedDiff    fixedRead[browse.DiffResult]
 	fixedChanges fixedRead[[]gitread.Change]
+	fixedStats   fixedRead[gitread.ChangeStats]
 }
 
 // fixedRead caches one read of an immutable commit and shares reads that are
@@ -153,6 +154,7 @@ func NewBrowser(host string, registry *workspace.Registry, monitor *workspace.Mo
 	mux.HandleFunc("GET /api/w/{id}/search", b.request(b.search))
 	mux.HandleFunc("GET /api/w/{id}/file", b.request(b.file))
 	mux.HandleFunc("GET /api/w/{id}/diff", b.request(b.diff))
+	mux.HandleFunc("GET /api/w/{id}/change-stats", b.request(b.changeStats))
 	mux.HandleFunc("GET /api/w/{id}/events", b.request(b.events))
 	mux.HandleFunc("/api/", http.NotFound)
 	if assets != nil {
@@ -457,6 +459,32 @@ func (b *browser) diff(w http.ResponseWriter, r *http.Request, state *viewReposi
 	}
 	if b.isStale(r, state, target) {
 		b.stale(w)
+		return
+	}
+	writeJSON(w, result)
+}
+
+func (b *browser) changeStats(w http.ResponseWriter, r *http.Request, state *viewRepository) {
+	target, changes, ok := b.readTarget(w, r, state)
+	if !ok {
+		return
+	}
+	ctx := r.Context()
+	var result gitread.ChangeStats
+	var err error
+	if target.Working {
+		result, err = state.repo.WorkingChangeStats(ctx, changes)
+	} else {
+		result, err = state.fixedStats.get(ctx, target.OID, func(ctx context.Context) (gitread.ChangeStats, error) {
+			return state.repo.CommitStats(ctx, target.OID)
+		})
+	}
+	if b.isStale(r, state, target) {
+		b.stale(w)
+		return
+	}
+	if err != nil {
+		b.readError(w, err)
 		return
 	}
 	writeJSON(w, result)

@@ -16,7 +16,7 @@
  * with the new generation. Every other status is an ordinary failure.
  */
 
-import type { Change } from "../panes/changesPane";
+import type { Change, ChangeStats } from "../panes/changesPane";
 import type { FileNode } from "../panes/filesPane";
 import type { HistoryCommit } from "../panes/historyPane";
 
@@ -254,6 +254,7 @@ export type ApiClient = {
   readonly history: (query: HistoryQuery, signal?: AbortSignal) => Promise<HistoryPayload>;
   readonly file: (query: FileQuery, signal?: AbortSignal) => Promise<FileContent>;
   readonly diff: (query: DiffQuery, signal?: AbortSignal) => Promise<DiffResult>;
+  readonly changeStats: (query: TargetParams, signal?: AbortSignal) => Promise<ChangeStats>;
   readonly search: (query: SearchQuery, signal?: AbortSignal) => Promise<SearchResult>;
 };
 
@@ -420,6 +421,12 @@ export function createClient({
     history: (query, signal) => read<HistoryPayload>(fetch, historyURL(workspaceId, query), signal),
     file: (query, signal) => read<FileContent>(fetch, fileURL(workspaceId, query), signal),
     diff: (query, signal) => read<DiffResult>(fetch, diffURL(workspaceId, query), signal),
+    changeStats: (query, signal) =>
+      read<ChangeStats>(
+        fetch,
+        withQuery(workspaceURL(workspaceId, "change-stats"), targetEntries(query)),
+        signal,
+      ),
     search: (query, signal) => read<SearchResult>(fetch, searchURL(workspaceId, query), signal),
   };
 }

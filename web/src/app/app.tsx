@@ -58,7 +58,7 @@ import type {
   Side,
   ViewPayload,
 } from "../api/client";
-import type { Change } from "../panes/changesPane";
+import type { Change, ChangeStats } from "../panes/changesPane";
 import type { FileNode } from "../panes/filesPane";
 import type { HistoryCommit } from "../panes/historyPane";
 import type { RevisionOption } from "../panes/revisionPicker";
@@ -178,6 +178,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
     readSelection(window.location.search),
   );
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [changeStats, setChangeStats] = useState<{ key: string; data: ChangeStats | null }>();
   const [initialError, setInitialError] = useState<string | null>(null);
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [eventError, setEventError] = useState<string | null>(null);
@@ -332,6 +333,28 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
       controller.abort();
     };
   }, [client, loadViewer, refreshToken, revisionPicker, selection, workspaceId]);
+
+  const statsWorking = snapshot?.view.target.working ?? false;
+  const statsOID = snapshot?.view.target.oid ?? "";
+  const statsGeneration = statsWorking ? (snapshot?.view.generation ?? "") : "";
+  const statsKey = JSON.stringify([statsWorking, statsOID, statsGeneration]);
+  const hasChanges = (snapshot?.view.changes.length ?? 0) > 0;
+  useEffect(() => {
+    if (!hasChanges) return;
+    const controller = new AbortController();
+    const target = { working: statsWorking, oid: statsOID, generation: statsGeneration };
+    void (async () => {
+      try {
+        const data = await client.changeStats(target, controller.signal);
+        if (!controller.signal.aborted) setChangeStats({ key: statsKey, data });
+      } catch (error) {
+        if (controller.signal.aborted || isAbort(error)) return;
+        if (isStale(error)) refresh();
+        else setChangeStats({ key: statsKey, data: null });
+      }
+    })();
+    return () => controller.abort();
+  }, [client, hasChanges, refresh, statsGeneration, statsKey, statsOID, statsWorking]);
 
   // Directories are read as the tree is opened. A refresh can commit a tree set
   // that was captured before a folder was expanded, so any still-missing folder
@@ -734,6 +757,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
           <ChangesPane
             deletedFolders={snapshot.view.deletedFolders}
             changes={snapshot.view.changes}
+            stats={changeStats?.key === statsKey ? changeStats.data : undefined}
             working={snapshot.view.target.working}
             browsingBranch={committed.revision.kind === "branch" && !snapshot.view.target.working}
             selectedPath={navigation.path}

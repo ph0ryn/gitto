@@ -143,6 +143,10 @@ export async function runScenario({ url, baseOrigin, fixture, chromePath, artifa
     });
     await stagedRow.waitFor({ state: "visible", timeout: 30_000 });
     await unstagedRow.waitFor({ state: "visible", timeout: 30_000 });
+    await stagedRow.getByText("+ 1", { exact: true }).waitFor({ state: "visible" });
+    await unstagedRow.getByText("− 1", { exact: true }).waitFor({ state: "visible" });
+    const workingTotal = working.locator(".changes-total");
+    await workingTotal.getByTitle("2 added, 2 deleted").waitFor({ state: "visible" });
 
     const folder = working.locator(".change-tree summary.tree-row").filter({ hasText: /^src$/ });
     await folder.click();
@@ -165,6 +169,9 @@ export async function runScenario({ url, baseOrigin, fixture, chromePath, artifa
       .waitFor({ state: "visible", timeout: 30_000 });
 
     const fixedText = await codeText(fixed);
+    await fixed.locator(".changes-total").getByTitle("4 added, 0 deleted").waitFor({
+      state: "visible",
+    });
     assert.match(fixedText, /alpha/);
     assert.match(fixedText, /\nbeta\n/);
     assert.match(fixedText, /gamma/);
@@ -201,6 +208,7 @@ export async function runScenario({ url, baseOrigin, fixture, chromePath, artifa
       exact: true,
     });
     await stableRow.waitFor({ state: "visible", timeout: 20_000 });
+    await workingTotal.getByTitle("1 added, 1 deleted").waitFor({ state: "visible" });
     const externalUpdateMs = Math.round(performance.now() - commitFinished);
     assert.equal(
       await working.evaluate(() => window.__gittoE2E),

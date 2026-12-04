@@ -256,6 +256,53 @@ func (f *viewFixture) get(path string) *httptest.ResponseRecorder {
 	return res
 }
 
+func TestBrowserChangeStats(t *testing.T) {
+	f := newViewFixture(t)
+	first := f.git("rev-parse", "HEAD")
+	f.git("mv", "tracked.txt", "renamed.txt")
+	f.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgSign=false", "commit", "-qm", "Rename")
+	renamed := f.git("rev-parse", "HEAD")
+
+	f.write("renamed.txt", "two\nthree\n")
+	f.git("add", "renamed.txt")
+	f.write("renamed.txt", "three\n")
+	f.write("new.txt", strings.Repeat("line\n", 1600)+"last line")
+	f.write("binary.dat", "header\x00content")
+
+	view := f.get(f.base + "/view")
+	var data overview
+	if view.Code != http.StatusOK || json.Unmarshal(view.Body.Bytes(), &data) != nil {
+		t.Fatalf("view = %d: %s", view.Code, view.Body.String())
+	}
+	read := func(query string) gitread.ChangeStats {
+		t.Helper()
+		res := f.get(f.base + "/change-stats?" + query)
+		var stats gitread.ChangeStats
+		if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &stats) != nil {
+			t.Fatalf("change-stats = %d: %s", res.Code, res.Body.String())
+		}
+		return stats
+	}
+	check := func(stats gitread.ChangeStats, side, path string, want gitread.LineStats) {
+		t.Helper()
+		got, ok := stats[side][path]
+		if !ok || got != want {
+			t.Errorf("%s %s = %+v (present %t), want %+v", side, path, got, ok, want)
+		}
+	}
+
+	working := read("working=true&oid=" + renamed + "&generation=" + url.QueryEscape(data.Generation))
+	check(working, "staged", "renamed.txt", gitread.LineStats{Additions: 2, Deletions: 1})
+	check(working, "unstaged", "renamed.txt", gitread.LineStats{Deletions: 1})
+	check(working, "untracked", "new.txt", gitread.LineStats{Additions: 1601})
+	check(working, "untracked", "binary.dat", gitread.LineStats{Binary: true})
+	check(read("working=false&oid="+first), "committed", "tracked.txt", gitread.LineStats{Additions: 1})
+	check(read("working=false&oid="+renamed), "committed", "renamed.txt", gitread.LineStats{})
+	if res := f.get(f.base + "/change-stats?working=true&oid=" + renamed + "&generation=stale"); res.Code != http.StatusConflict {
+		t.Fatalf("stale change-stats = %d: %s", res.Code, res.Body.String())
+	}
+}
+
 func TestBrowserBranchViewReportsOnlyWorkingChanges(t *testing.T) {
 	f := newViewFixture(t)
 	f.git("branch", "-M", "current")

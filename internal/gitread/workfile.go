@@ -68,20 +68,30 @@ var (
 // concurrent save that replaces an entry by rename is read as either the old or
 // the new entry, never as a mixture of both.
 func (r Repository) ReadWorktreeFile(relPath string, maxBytes int64) (WorktreeFile, error) {
+	if maxBytes < 0 {
+		return WorktreeFile{}, fmt.Errorf("gitread: read worktree file %q: negative maximum size %d", relPath, maxBytes)
+	}
+	return r.readWorktree(relPath, func(file io.Reader, size int64) (WorktreeFile, error) {
+		return readWorktreeContent(file, size, maxBytes)
+	})
+}
+
+type worktreeContentReader func(io.Reader, int64) (WorktreeFile, error)
+
+// readWorktree provides a safe file handle to the regular-file reader.
+// Symlinks still return the link text through WorktreeFile.
+func (r Repository) readWorktree(relPath string, read worktreeContentReader) (WorktreeFile, error) {
 	if r.Root == "" {
 		return WorktreeFile{}, errors.New("gitread: read worktree file: repository has no root")
 	}
 	if r.Bare {
 		return WorktreeFile{}, fmt.Errorf("gitread: read worktree file %q: repository has no worktree", relPath)
 	}
-	if maxBytes < 0 {
-		return WorktreeFile{}, fmt.Errorf("gitread: read worktree file %q: negative maximum size %d", relPath, maxBytes)
-	}
 	parts, err := splitWorktreePath(relPath)
 	if err != nil {
 		return WorktreeFile{}, worktreeReadError(relPath, err)
 	}
-	return readWorktreeFile(r.Root, relPath, parts, maxBytes)
+	return readWorktreeFile(r.Root, relPath, parts, read)
 }
 
 // splitWorktreePath checks that relPath is a relative slash-separated path

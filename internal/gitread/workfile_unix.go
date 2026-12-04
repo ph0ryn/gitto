@@ -25,7 +25,7 @@ func isWorktreeGitMetadata(part string) bool {
 	return strings.EqualFold(part, ".git")
 }
 
-func readWorktreeFile(root, relPath string, parts []string, maxBytes int64) (WorktreeFile, error) {
+func readWorktreeFile(root, relPath string, parts []string, read worktreeContentReader) (WorktreeFile, error) {
 	rootFD, err := openWorktreeDir(unix.AT_FDCWD, root)
 	if err != nil {
 		return WorktreeFile{}, worktreeOpenError(relPath, err)
@@ -41,7 +41,7 @@ func readWorktreeFile(root, relPath string, parts []string, maxBytes int64) (Wor
 		dirFD = nextFD
 	}
 
-	return readWorktreeLeaf(dirFD, parts[len(parts)-1], relPath, maxBytes)
+	return readWorktreeLeaf(dirFD, parts[len(parts)-1], relPath, read)
 }
 
 // openWorktreeDir opens one directory component without following a symlink.
@@ -55,7 +55,7 @@ func openWorktreeDir(dirFD int, name string) (int, error) {
 // gets back describes exactly the entry that was opened, so a later rename of
 // that name cannot change what is read. O_NONBLOCK stops a FIFO without a
 // writer from blocking the open; the file type is checked before any read.
-func readWorktreeLeaf(dirFD int, leaf, relPath string, maxBytes int64) (WorktreeFile, error) {
+func readWorktreeLeaf(dirFD int, leaf, relPath string, read worktreeContentReader) (WorktreeFile, error) {
 	flags := unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC
 	for attempt := 0; ; attempt++ {
 		fd, err := openatRetry(dirFD, leaf, flags)
@@ -73,14 +73,14 @@ func readWorktreeLeaf(dirFD int, leaf, relPath string, maxBytes int64) (Worktree
 			}
 			return WorktreeFile{}, worktreeOpenError(relPath, linkErr)
 		}
-		return readWorktreeOpenFile(fd, relPath, maxBytes)
+		return readWorktreeOpenFile(fd, relPath, read)
 	}
 }
 
 // readWorktreeOpenFile checks the type of the entry it opened and reads only a
 // regular file. The type comes from the descriptor, not from the path, so a
 // concurrent replacement cannot make a special file look regular.
-func readWorktreeOpenFile(fd int, relPath string, maxBytes int64) (WorktreeFile, error) {
+func readWorktreeOpenFile(fd int, relPath string, read worktreeContentReader) (WorktreeFile, error) {
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
 		unix.Close(fd)
@@ -94,7 +94,7 @@ func readWorktreeOpenFile(fd int, relPath string, maxBytes int64) (WorktreeFile,
 			return WorktreeFile{}, worktreeReadError(relPath, errors.New("file descriptor is not open"))
 		}
 		defer file.Close()
-		out, err := readWorktreeContent(file, st.Size, maxBytes)
+		out, err := read(file, st.Size)
 		if err != nil {
 			return WorktreeFile{}, worktreeReadError(relPath, err)
 		}

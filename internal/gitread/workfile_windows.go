@@ -45,7 +45,7 @@ func isWorktreeGitMetadata(part string) bool {
 	return strings.EqualFold(strings.TrimRight(part, ". "), ".git")
 }
 
-func readWorktreeFile(root, relPath string, parts []string, maxBytes int64) (WorktreeFile, error) {
+func readWorktreeFile(root, relPath string, parts []string, read worktreeContentReader) (WorktreeFile, error) {
 	rootName, err := windows.UTF16PtrFromString(root)
 	if err != nil {
 		return WorktreeFile{}, worktreeOpenError(relPath, err)
@@ -102,7 +102,7 @@ func readWorktreeFile(root, relPath string, parts []string, maxBytes int64) (Wor
 	if err != nil {
 		return WorktreeFile{}, worktreeOpenError(relPath, err)
 	}
-	return readWorktreeHandle(handle, relPath, maxBytes)
+	return readWorktreeHandle(handle, relPath, read)
 }
 
 // openWorktreeComponent opens exactly one component relative to an open parent
@@ -141,7 +141,7 @@ func openWorktreeComponent(dirHandle windows.Handle, name string, options uint32
 
 // readWorktreeHandle inspects the opened handle and reads from it, so the type
 // and the bytes always describe the same entry even if the name is replaced.
-func readWorktreeHandle(handle windows.Handle, relPath string, maxBytes int64) (WorktreeFile, error) {
+func readWorktreeHandle(handle windows.Handle, relPath string, read worktreeContentReader) (WorktreeFile, error) {
 	fileType, err := windows.GetFileType(handle)
 	if err != nil {
 		windows.CloseHandle(handle)
@@ -180,7 +180,7 @@ func readWorktreeHandle(handle windows.Handle, relPath string, maxBytes int64) (
 	}
 	defer file.Close()
 	size := int64(info.FileSizeHigh)<<32 | int64(info.FileSizeLow)
-	out, err := readWorktreeContent(file, size, maxBytes)
+	out, err := read(file, size)
 	if err != nil {
 		return WorktreeFile{}, worktreeReadError(relPath, err)
 	}

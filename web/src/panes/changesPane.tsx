@@ -10,9 +10,18 @@ export type Change = {
   comparison: string;
 };
 
+type LineStats = {
+  additions: number;
+  deletions: number;
+  binary?: boolean;
+};
+
+export type ChangeStats = Readonly<Partial<Record<string, Readonly<Record<string, LineStats>>>>>;
+
 export type ChangesPaneProps = {
   deletedFolders?: readonly string[];
   changes: readonly Change[];
+  stats?: ChangeStats | null;
   working: boolean;
   browsingBranch?: boolean;
   selectedPath?: string;
@@ -61,6 +70,33 @@ function changeGroups(changes: readonly Change[], working: boolean): ChangeGroup
 
 function fileCount(changes: readonly Change[]): number {
   return new Set(changes.map((change) => change.path)).size;
+}
+
+function statsFor(stats: ChangeStats | null | undefined, change: Change): LineStats | undefined {
+  const files = stats?.[change.comparison];
+  return files && Object.hasOwn(files, change.path) ? files[change.path] : undefined;
+}
+
+function totalLines(changes: readonly Change[], stats: ChangeStats): LineStats | undefined {
+  const total = { additions: 0, deletions: 0 };
+  for (const change of changes) {
+    const lines = statsFor(stats, change);
+    if (lines === undefined) return undefined;
+    total.additions += lines.additions;
+    total.deletions += lines.deletions;
+  }
+  return total;
+}
+
+function LineCounts({ lines }: { lines: LineStats | undefined }) {
+  if (lines === undefined) return null;
+  if (lines.binary) return <small className="change-binary">Binary</small>;
+  return (
+    <span className="change-stats" title={`${lines.additions} added, ${lines.deletions} deleted`}>
+      <span className="diff-add">+ {lines.additions}</span>
+      <span className="diff-del">− {lines.deletions}</span>
+    </span>
+  );
 }
 
 function changeState(kind: string): ChangeState {
@@ -170,6 +206,7 @@ function StageCheckbox({ change }: { change: Change }) {
 
 function ChangeRow({
   change,
+  lines,
   name,
   depth,
   selected,
@@ -177,6 +214,7 @@ function ChangeRow({
   onSelect,
 }: {
   change: Change;
+  lines?: LineStats;
   name: string;
   depth: number;
   selected: boolean;
@@ -202,6 +240,7 @@ function ChangeRow({
         <TreeChevron />
         <EntryIcon name={name} kind="blob" />
         <span className="tree-name">{name}</span>
+        <LineCounts lines={lines} />
       </button>
       {working ? <StageCheckbox change={change} /> : null}
     </div>
@@ -210,7 +249,7 @@ function ChangeRow({
 
 type TreeProps = Pick<
   ChangesPaneProps,
-  "working" | "selectedPath" | "selectedComparison" | "onSelect"
+  "working" | "stats" | "selectedPath" | "selectedComparison" | "onSelect"
 >;
 
 function ChangeTree({
@@ -251,6 +290,7 @@ function ChangeTree({
           <li key={`file:${change.comparison}:${change.path}:${change.oldPath ?? ""}`}>
             <ChangeRow
               change={change}
+              lines={statsFor(props.stats, change)}
               name={name}
               depth={depth}
               working={props.working}
@@ -285,6 +325,7 @@ function EmptyState({ working, browsingBranch }: { working: boolean; browsingBra
 
 export function ChangesPane({
   changes,
+  stats,
   deletedFolders = [],
   working,
   browsingBranch = false,
@@ -293,11 +334,23 @@ export function ChangesPane({
   onSelect,
 }: ChangesPaneProps) {
   const groups = changeGroups(changes, working);
+  const total = stats && totalLines(changes, stats);
 
   return (
     <aside className="changes-column" aria-label="Changed files">
       <div className="column-heading">
         <h2>Changes</h2>
+        {changes.length > 0 && stats !== undefined && (
+          <div className="changes-total">
+            {total ? (
+              <LineCounts lines={total} />
+            ) : (
+              <span className="change-stats" title="Line counts unavailable">
+                —
+              </span>
+            )}
+          </div>
+        )}
         <span>{fileCount(changes)}</span>
       </div>
       <div className="pane-scroll changes-list">
@@ -310,16 +363,15 @@ export function ChangesPane({
               <details key={group.label} className="change-group" open>
                 <summary>
                   <span>{group.label}</span>
-                  <span
-                    className="change-stats"
-                    title={`${count} ${count === 1 ? "file" : "files"}`}
-                  >
-                    {count}
+                  <span className="change-group-counts">
+                    {stats && <LineCounts lines={totalLines(group.changes, stats)} />}
+                    <span title={`${count} ${count === 1 ? "file" : "files"}`}>{count}</span>
                   </span>
                 </summary>
                 <ChangeTree
                   nodes={changeTree(group.changes, deletedFolders)}
                   working={working}
+                  stats={stats}
                   selectedPath={selectedPath}
                   selectedComparison={selectedComparison}
                   onSelect={onSelect}
