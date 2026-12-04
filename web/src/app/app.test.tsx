@@ -729,7 +729,8 @@ describe("refresh and connection", () => {
       .mockImplementation(async ({ path }) => fileContent(path));
     render(<App createClient={() => client} />);
 
-    expect(await screen.findByRole("heading", { name: "README.md" })).toBeInTheDocument();
+    expect(await screen.findByText("// README.md")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "README.md" })).toBeInTheDocument();
     expect(view).toHaveBeenCalledTimes(2);
     expect(file).toHaveBeenCalledTimes(2);
   });

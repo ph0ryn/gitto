@@ -320,10 +320,36 @@ func TestBrowserViewStalenessFollowsTarget(t *testing.T) {
 	defer release()
 	fixed := f.base + "/view?kind=commit&name=" + f.git("rev-parse", "HEAD")
 
+	done := make(chan struct{})
+	var churn sync.WaitGroup
+	churn.Add(1)
+	go func() {
+		defer churn.Done()
+		// Space writes just past monitor's coalesceQuiet (50ms) so updates
+		// keep firing while /view reads are in flight.
+		ticker := time.NewTicker(65 * time.Millisecond)
+		defer ticker.Stop()
+		path := filepath.Join(f.root, "churn.txt")
+		for i := 0; ; i++ {
+			if err := os.WriteFile(path, []byte("churn "+strconv.Itoa(i)+"\n"), 0o644); err != nil {
+				t.Errorf("write churn file: %v", err)
+				return
+			}
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	defer func() {
+		close(done)
+		churn.Wait()
+	}()
+
 	fixedConflicts, worktreeConflicts, reads := 0, 0, 0
-	deadline := time.Now().Add(3 * time.Second)
-	for ; reads < 40 || time.Now().Before(deadline); reads++ {
-		f.write("tracked.txt", "churn "+strconv.Itoa(reads)+"\n")
+	deadline := time.Now().Add(10 * time.Second)
+	for ; time.Now().Before(deadline) && (reads < 10 || worktreeConflicts == 0); reads++ {
 		if res := f.get(fixed); res.Code == http.StatusConflict {
 			fixedConflicts++
 		} else if res.Code != http.StatusOK {
