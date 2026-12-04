@@ -1,5 +1,7 @@
 import { EntryIcon } from "./entryIcon";
+import { RevisionPicker } from "./revisionPicker";
 
+import type { RevisionOption } from "./revisionPicker";
 import type { CSSProperties } from "react";
 
 export type FileNode = {
@@ -10,7 +12,7 @@ export type FileNode = {
 };
 
 export type FilesPaneProps = {
-  options: readonly { value: string; label: string }[];
+  options: readonly RevisionOption[];
   revision: string;
   name: string;
   selectedPath?: string;
@@ -18,6 +20,7 @@ export type FilesPaneProps = {
   directories: ReadonlyMap<string, readonly FileNode[]>;
   errors: ReadonlyMap<string, string>;
   onRevision: (value: string) => void;
+  onRevisionPickerOpenChange: (open: boolean) => void;
   onToggle: (path: string) => void;
   onRetry: (path: string) => void;
   onFile: (path: string) => void;
@@ -28,24 +31,6 @@ type TreeProps = Pick<
   FilesPaneProps,
   "selectedPath" | "expanded" | "directories" | "errors" | "onToggle" | "onRetry" | "onFile"
 >;
-
-function BranchIcon() {
-  return (
-    <svg
-      className="ui-icon"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      aria-hidden="true"
-    >
-      <circle cx="6" cy="5" r="2" />
-      <circle cx="6" cy="19" r="2" />
-      <circle cx="18" cy="5" r="2" />
-      <path d="M6 7v10M18 7a9 9 0 0 1-9 9H6" />
-    </svg>
-  );
-}
 
 function CloseIcon() {
   return (
@@ -163,6 +148,7 @@ export function FilesPane({
   directories,
   errors,
   onRevision,
+  onRevisionPickerOpenChange,
   onToggle,
   onRetry,
   onFile,
@@ -171,18 +157,12 @@ export function FilesPane({
   return (
     <aside className="files-column" aria-label="File tree">
       <div className="column-heading branch-heading">
-        <BranchIcon />
-        <select
-          aria-label="Branch"
-          value={revision}
-          onChange={(event) => onRevision(event.target.value)}
-        >
-          {options.map((option) => (
-            <option key={option.value} value={option.value}>
-              {option.label}
-            </option>
-          ))}
-        </select>
+        <RevisionPicker
+          options={options}
+          revision={revision}
+          onRevision={onRevision}
+          onOpenChange={onRevisionPickerOpenChange}
+        />
         <button
           type="button"
           className="icon-button repository-close-button"

@@ -23,10 +23,11 @@ const src: FileNode[] = [
 function props(overrides: Partial<FilesPaneProps> = {}): FilesPaneProps {
   return {
     options: [
-      { value: "HEAD", label: "HEAD" },
-      { value: "release", label: "release" },
+      { value: "branch:main", label: "main", kind: "branch", checkedOut: true },
+      { value: "branch:release", label: "release", kind: "branch" },
+      { value: "tag:release", label: "release", kind: "tag" },
     ],
-    revision: "HEAD",
+    revision: "branch:main",
     name: "hello-gitto",
     expanded: new Set<string>(),
     directories: new Map([
@@ -35,6 +36,7 @@ function props(overrides: Partial<FilesPaneProps> = {}): FilesPaneProps {
     ]),
     errors: new Map<string, string>(),
     onRevision: vi.fn(),
+    onRevisionPickerOpenChange: vi.fn(),
     onToggle: vi.fn(),
     onRetry: vi.fn(),
     onFile: vi.fn(),
@@ -48,24 +50,63 @@ function renderPane(overrides: Partial<FilesPaneProps> = {}) {
 }
 
 describe("FilesPane revision selector", () => {
-  it("offers the given options and reports the chosen revision", async () => {
+  it("separates a branch and tag of the same name and selects by ref kind", async () => {
+    const user = userEvent.setup();
     const onRevision = vi.fn();
-    renderPane({ onRevision });
+    const pane = renderPane({ onRevision });
+    const trigger = screen.getByRole("button", { name: "Revision: main" });
 
-    const select = screen.getByRole("combobox", { name: "Branch" });
-    expect(select).toHaveValue("HEAD");
-    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
-      "HEAD",
-      "release",
-    ]);
+    await user.click(trigger);
+    expect(screen.getByRole("tab", { name: "Branches" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("button", { name: "main Checked out" })).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+    await user.click(screen.getByRole("button", { name: "release" }));
+    expect(onRevision).toHaveBeenLastCalledWith("branch:release");
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
 
-    await userEvent.setup().selectOptions(select, "release");
-    expect(onRevision).toHaveBeenCalledWith("release");
+    await user.click(trigger);
+    await user.click(screen.getByRole("tab", { name: "Tags" }));
+    expect(screen.queryByRole("button", { name: "main Checked out" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "release" }));
+    expect(onRevision).toHaveBeenLastCalledWith("tag:release");
+
+    pane.rerender(<FilesPane {...props({ revision: "tag:release" })} />);
+    await user.click(screen.getByRole("button", { name: "Revision: tag: release" }));
+    expect(screen.getByRole("tab", { name: "Tags" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("button", { name: "release" })).toHaveAttribute("aria-current", "true");
   });
 
-  it("keeps the revision controlled by the caller", () => {
-    renderPane({ revision: "release" });
-    expect(screen.getByRole("combobox", { name: "Branch" })).toHaveValue("release");
+  it("keeps a fixed commit visible and supports keyboard and outside dismissal", async () => {
+    const user = userEvent.setup();
+    renderPane({
+      revision: "commit:abc",
+      options: [
+        { value: "HEAD", label: "Detached · abc", kind: "head" },
+        { value: "commit:abc", label: "commit abc", kind: "commit" },
+      ],
+    });
+    const trigger = screen.getByRole("button", { name: "Revision: commit abc" });
+
+    await user.tab();
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("tab", { name: "Branches" })).toHaveFocus();
+    expect(screen.getByRole("button", { name: "commit abc" })).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+    await user.keyboard("{ArrowRight}");
+    expect(screen.getByRole("tab", { name: "Tags" })).toHaveFocus();
+    expect(screen.getByText("No tags")).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+
+    await user.click(trigger);
+    await user.click(screen.getByRole("button", { name: "README.md" }));
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
   });
 });
 

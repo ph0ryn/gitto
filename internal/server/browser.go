@@ -129,6 +129,7 @@ func (c *fixedRead[T]) endLocked(flight *fixedFlight[T]) {
 }
 
 type overview struct {
+	Bare           bool             `json:"bare,omitempty"`
 	DeletedFolders []string         `json:"deletedFolders,omitempty"`
 	Root           string           `json:"root"`
 	Name           string           `json:"name"`
@@ -277,6 +278,7 @@ func (b *browser) view(w http.ResponseWriter, r *http.Request, state *viewReposi
 		return
 	}
 	data := overview{
+		Bare:           state.repo.Bare,
 		DeletedFolders: deletedFolders,
 		Root:           state.repo.Root, Name: filepath.Base(state.repo.Root), Target: target,
 		Refs: append([]gitread.Ref{}, refs...), Changes: append([]gitread.Change{}, changes...),

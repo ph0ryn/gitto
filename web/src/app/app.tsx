@@ -63,6 +63,7 @@ import type {
 import type { Change } from "../panes/changesPane";
 import type { FileNode } from "../panes/filesPane";
 import type { HistoryCommit } from "../panes/historyPane";
+import type { RevisionOption } from "../panes/revisionPicker";
 import type { Revision, Selection } from "./selection";
 
 /** The number of /view reloads one stale generation may cost. */
@@ -202,6 +203,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
   const skipRef = useRef<{ readonly key: string; readonly token: number } | null>(null);
   const historyOidRef = useRef<string | undefined>(undefined);
   const fixedCommitRef = useRef(false);
+  const revisionPickerOpenRef = useRef(false);
 
   const selection = "selection" in urlState ? urlState.selection : undefined;
   const revisionPicker = "revisionPicker" in urlState && urlState.revisionPicker === true;
@@ -232,6 +234,14 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
   const refreshIfLoaded = useCallback(() => {
     if (lastSnapshotRef.current !== null) refresh();
   }, [refresh]);
+
+  const onRevisionPickerOpenChange = useCallback(
+    (open: boolean) => {
+      revisionPickerOpenRef.current = open;
+      if (open && fixedCommitRef.current) refreshIfLoaded();
+    },
+    [refreshIfLoaded],
+  );
 
   // Read the Viewer content that belongs to a committed snapshot. Files and
   // Changes are already on screen, so a slow or failing read only affects the
@@ -440,7 +450,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
             ? "Automatic updates are unavailable. Reload the page to see the latest changes."
             : null,
         );
-        if (!fixedCommitRef.current) refreshIfLoaded();
+        if (!fixedCommitRef.current || revisionPickerOpenRef.current) refreshIfLoaded();
       } catch (error) {
         console.error("Failed to read the workspace update", error);
       }
@@ -668,6 +678,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
   // Controls follow the URL immediately; the Viewer keeps showing the last
   // successful content until the matching refresh is committed.
   const navigation = selection ?? committed;
+  const picker = revisionPickerState(snapshot.view, navigation.revision);
   const historyBranch = branchForHistory(committed, snapshot.view.target);
   const notice = eventError ?? historyError;
 
@@ -686,14 +697,15 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
       <main className="app-shell">
         <div className="workspace" ref={workspaceRef}>
           <FilesPane
-            options={revisionOptions(snapshot.view, navigation.revision)}
-            revision={revisionValue(navigation.revision)}
+            options={picker.options}
+            revision={picker.value}
             name={snapshot.view.name}
             selectedPath={navigation.path}
             expanded={expanded}
             directories={snapshot.trees}
             errors={snapshot.treeErrors}
             onRevision={selectRevision}
+            onRevisionPickerOpenChange={onRevisionPickerOpenChange}
             onToggle={toggleDirectory}
             onRetry={retryDirectory}
             onFile={openFile}
@@ -986,40 +998,47 @@ function revisionOf(value: string): Revision | undefined {
   }
 }
 
-function revisionOptions(
-  view: ViewPayload,
-  revision: Revision,
-): { readonly value: string; readonly label: string }[] {
-  const head = view.target.head.branch === "" ? "HEAD" : `HEAD · ${view.target.head.branch}`;
-  const options: { value: string; label: string }[] = [{ value: "HEAD", label: head }];
+function revisionPickerState(view: ViewPayload, revision: Revision) {
+  const { branch, oid } = view.target.head;
+  // HEAD may name an unborn branch that is still absent from the ref list.
+  const checkout: RevisionOption =
+    branch === ""
+      ? { value: "HEAD", label: `Detached · ${shortOid(oid)}`, kind: "head" }
+      : {
+          value: refValue({ kind: "branch", name: branch }),
+          label: branch,
+          kind: "branch",
+          checkedOut: !view.bare,
+        };
+  const options = new Map<string, RevisionOption>([[checkout.value, checkout]]);
   for (const ref of view.refs) {
     const value = refValue(ref);
-    if (options.some((option) => option.value === value)) continue;
-    options.push({ value, label: ref.kind === "tag" ? `tag: ${ref.name}` : ref.name });
+    if (!options.has(value)) options.set(value, { value, label: ref.name, kind: ref.kind });
   }
-  const current = revisionValue(revision);
-  if (!options.some((option) => option.value === current)) {
-    options.push({ value: current, label: revisionOptionLabel(revision) });
+  const followsCheckout = revision.kind === "implicit" || revision.kind === "head";
+  const value = followsCheckout ? checkout.value : revisionValue(revision);
+  if (!followsCheckout && !options.has(value)) {
+    options.set(value, {
+      value,
+      label: revisionOptionLabel(revision),
+      kind: revision.kind,
+    });
   }
-  return options;
+  return { value, options: [...options.values()] };
 }
 
 function refValue(ref: Ref): string {
   return serializeSelection({ revision: { kind: ref.kind, name: ref.name } }).get("rev") ?? "HEAD";
 }
 
-function revisionOptionLabel(revision: Revision): string {
+function revisionOptionLabel(revision: Exclude<Revision, { kind: "implicit" | "head" }>): string {
   switch (revision.kind) {
     case "commit":
       return `commit ${shortOid(revision.oid)}`;
     case "expression":
-      return revision.name;
     case "branch":
-      return revision.name;
     case "tag":
-      return `tag: ${revision.name}`;
-    default:
-      return "HEAD";
+      return revision.name;
   }
 }
 

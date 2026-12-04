@@ -154,6 +154,79 @@ function deferred<T>() {
 }
 
 describe("repository route", () => {
+  it("marks the checked out branch separately from the selected revision", async () => {
+    setLocation(WORKSPACE);
+    const user = userEvent.setup();
+    const { client, view } = harness();
+    view.mockImplementation(async ({ kind }) =>
+      kind === "tag"
+        ? fixedView({
+            refs: [
+              { name: "main", kind: "branch" },
+              { name: "main", kind: "tag" },
+            ],
+          })
+        : workingView({
+            refs: [
+              { name: "main", kind: "branch" },
+              { name: "main", kind: "tag" },
+            ],
+          }),
+    );
+    render(<App createClient={() => client} />);
+
+    await user.click(await screen.findByRole("button", { name: "Revision: main" }));
+    const branch = screen.getByRole("button", { name: "main Checked out" });
+    expect(branch).toHaveAttribute("aria-current", "true");
+    await user.click(screen.getByRole("tab", { name: "Tags" }));
+    await user.click(screen.getByRole("button", { name: "main" }));
+    expect(new URLSearchParams(location.search).get("rev")).toBe("tag:main");
+
+    await user.click(await screen.findByRole("button", { name: "Revision: tag: main" }));
+    await user.click(screen.getByRole("tab", { name: "Branches" }));
+    const checkedOut = screen.getByRole("button", { name: "main Checked out" });
+    expect(checkedOut).not.toHaveAttribute("aria-current");
+    await user.click(checkedOut);
+    expect(new URLSearchParams(location.search).get("rev")).toBe("branch:main");
+  });
+
+  it.each([
+    {
+      title: "an unborn checkout",
+      view: workingView({
+        target: { working: true, oid: "", head: { oid: "", branch: "main" } },
+        refs: [],
+      }),
+      label: "main",
+      row: "main Checked out",
+    },
+    {
+      title: "a detached checkout",
+      view: workingView({ target: { working: true, oid: HEAD, head: { oid: HEAD, branch: "" } } }),
+      label: "Detached · aaaaaaaa",
+      row: "Detached · aaaaaaaa",
+    },
+    {
+      title: "a bare repository",
+      view: workingView({
+        bare: true,
+        target: { working: false, oid: HEAD, head: { oid: HEAD, branch: "main" } },
+      }),
+      label: "main",
+      row: "main",
+    },
+  ])("shows the current revision for $title", async ({ view: payload, label, row }) => {
+    setLocation(WORKSPACE);
+    const { client, view } = harness();
+    view.mockResolvedValue(payload);
+    render(<App createClient={() => client} />);
+
+    await userEvent
+      .setup()
+      .click(await screen.findByRole("button", { name: `Revision: ${label}` }));
+    expect(screen.getByRole("button", { name: row })).toHaveAttribute("aria-current", "true");
+  });
+
   it("uses the repository name in the tab title until the repository closes", async () => {
     setLocation(`${WORKSPACE}?rev=HEAD`);
     const { client, view } = harness();
@@ -650,6 +723,39 @@ describe("refresh and connection", () => {
       ),
     );
     await waitFor(() => expect(view.mock.calls.length).toBeGreaterThan(afterOpen));
+  });
+
+  it("refreshes the checkout marker when opening the picker from a fixed commit", async () => {
+    setLocation(`${WORKSPACE}?rev=commit:${OTHER}`);
+    const user = userEvent.setup();
+    const { client, view } = harness();
+    const source = new FakeSource();
+    view.mockResolvedValue(fixedView());
+    render(
+      <App createClient={() => client} createSource={() => source as unknown as EventSource} />,
+    );
+    const trigger = await screen.findByRole("button", { name: "Revision: commit bbbbbbbb" });
+
+    function checkout(branch: string) {
+      view.mockResolvedValue(
+        fixedView({
+          target: { working: false, oid: OTHER, head: { oid: HEAD, branch } },
+        }),
+      );
+    }
+
+    checkout("feature");
+    await user.click(trigger);
+    expect(await screen.findByRole("button", { name: "feature Checked out" })).toBeInTheDocument();
+
+    checkout("next");
+    act(() =>
+      source.onmessage?.(
+        new MessageEvent("message", { data: JSON.stringify({ generation: "srv/3" }) }),
+      ),
+    );
+    expect(await screen.findByRole("button", { name: "next Checked out" })).toBeInTheDocument();
+    expect(new URLSearchParams(location.search).get("rev")).toBe(`commit:${OTHER}`);
   });
 
   it("leaves a fixed commit alone when the worktree changes", async () => {
