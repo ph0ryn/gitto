@@ -25,7 +25,7 @@
         let
           inherit (pkgs) lib;
           fs = lib.fileset;
-          version = "1.1.0";
+          version = "1.1.1";
           bunTools = bun2nix.packages.${pkgs.stdenv.buildPlatform.system}.default;
           isWebTest =
             file: lib.hasSuffix ".test.ts" file.name || lib.hasSuffix ".test.tsx" file.name;
