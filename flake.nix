@@ -23,12 +23,50 @@
       mkGitto =
         pkgs:
         let
+          inherit (pkgs) lib;
+          fs = lib.fileset;
           version = "1.0.1";
           bunTools = bun2nix.packages.${pkgs.stdenv.buildPlatform.system}.default;
+          isWebTest =
+            file: lib.hasSuffix ".test.ts" file.name || lib.hasSuffix ".test.tsx" file.name;
+          frontendCommonFiles = fs.unions [
+            ./web/bun.lock
+            ./web/index.html
+            ./web/package.json
+            ./web/tsconfig.json
+            ./web/vite.config.ts
+            ./web/public
+          ];
+          frontendSrc = fs.toSource {
+            root = ./web;
+            fileset = fs.unions [
+              frontendCommonFiles
+              (fs.difference ./web/src (fs.fileFilter isWebTest ./web/src))
+            ];
+          };
+          frontendCheckSrc = fs.toSource {
+            root = ./web;
+            fileset = fs.unions [
+              frontendCommonFiles
+              ./web/.gitignore
+              ./web/vite.config.test.ts
+              ./web/src
+            ];
+          };
+          gittoSrc = fs.toSource {
+            root = ./.;
+            fileset = fs.unions [
+              ./go.mod
+              ./go.sum
+              ./cmd
+              ./internal
+              ./web/embed.go
+            ];
+          };
           frontend = pkgs.stdenvNoCC.mkDerivation {
             pname = "gitto-frontend";
             inherit version;
-            src = ./web;
+            src = frontendSrc;
             nativeBuildInputs = [ bunTools.hook ];
             bunDeps = bunTools.fetchBunDeps { bunNix = ./web/bun.nix; };
             bunInstallFlags = [
@@ -36,14 +74,16 @@
               "--frozen-lockfile"
               "--offline"
             ]
-            ++ pkgs.lib.optional pkgs.stdenv.buildPlatform.isDarwin "--backend=symlink";
+            ++ lib.optional pkgs.stdenv.buildPlatform.isDarwin "--backend=symlink";
+            dontRunLifecycleScripts = true;
             buildPhase = "bun run --bun build";
             installPhase = "cp -r dist $out";
+            passthru = { checkSrc = frontendCheckSrc; };
           };
           gitto = pkgs.buildGoModule {
             pname = "gitto";
             inherit version;
-            src = self;
+            src = gittoSrc;
             vendorHash = "sha256-K8UhSbtLVIoVPsl2q46J0JbyOEUm41BUmvQqt9OrnhE=";
             subPackages = [ "cmd/gitto" ];
             ldflags = [
@@ -104,6 +144,7 @@
             checkPhase = "go test -race ./...";
           };
           web = gitto.frontend.overrideAttrs {
+            src = gitto.frontend.checkSrc;
             doCheck = true;
             checkPhase = ''
               bun run --bun check
