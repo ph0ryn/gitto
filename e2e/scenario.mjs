@@ -299,6 +299,8 @@ export async function runScenario({ url, baseOrigin, fixture, chromePath, artifa
     await working.getByRole("button", { name: "feature", exact: true }).click();
     await working.getByRole("button", { name: /feature tip/, pressed: false }).waitFor();
     await working.getByText("Open a file", { exact: true }).waitFor({ state: "visible" });
+    const files = working.getByRole("complementary", { name: "File tree" });
+    const sourceFolder = files.getByRole("button", { name: "src", exact: true });
     const branchChanges = working.getByRole("complementary", { name: "Changed files" });
     const commitChange = branchChanges.getByRole("button", {
       name: rowName(partial, "Commit"),
@@ -306,11 +308,13 @@ export async function runScenario({ url, baseOrigin, fixture, chromePath, artifa
     });
     await branchChanges.getByText("No commit selected").waitFor({ state: "visible" });
     assert.equal(await commitChange.count(), 0);
+    assert.equal(await sourceFolder.getAttribute("data-change"), null);
     assert.equal(new URL(working.url()).searchParams.get("rev"), "branch:feature");
     await working.getByRole("button", { name: /feature tip/, pressed: false }).click();
     await commitChange.waitFor({ state: "visible" });
     await working.getByRole("heading", { name: `${featureTip.slice(0, 8)} changes` }).waitFor();
     await working.getByRole("table", { name: `${partial} diff` }).waitFor();
+    assert.equal(await sourceFolder.getAttribute("data-change"), "modified");
     assert.equal(new URL(working.url()).searchParams.get("rev"), `commit:${featureTip}`);
 
     const fileOpenStarted = performance.now();

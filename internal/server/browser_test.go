@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -253,6 +254,55 @@ func (f *viewFixture) get(path string) *httptest.ResponseRecorder {
 	res := httptest.NewRecorder()
 	f.handle.ServeHTTP(res, req)
 	return res
+}
+
+func TestBrowserBranchViewReportsOnlyWorkingChanges(t *testing.T) {
+	f := newViewFixture(t)
+	f.git("branch", "-M", "current")
+	f.git("branch", "other")
+	oid := f.git("rev-parse", "HEAD")
+
+	for _, tc := range []struct {
+		name, selector, content, change string
+		working                         bool
+	}{
+		{"clean worktree", "kind=branch&name=current", "one\n", "", true},
+		{"dirty worktree", "kind=branch&name=current", "two\n", "modified", true},
+		{"branch snapshot", "kind=branch&name=other", "two\n", "", false},
+		{"selected commit", "kind=commit&name=" + oid, "two\n", "added", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.write("tracked.txt", tc.content)
+			view := f.get(f.base + "/view?" + tc.selector)
+			var data overview
+			if view.Code != http.StatusOK || json.Unmarshal(view.Body.Bytes(), &data) != nil {
+				t.Fatalf("view = %d: %s", view.Code, view.Body.String())
+			}
+			if data.Target.Working != tc.working || data.Target.OID != oid {
+				t.Fatalf("unexpected target: %+v", data.Target)
+			}
+			if tc.change == "" && len(data.Changes) != 0 ||
+				tc.change != "" && (len(data.Changes) != 1 || data.Changes[0].Kind != tc.change) {
+				t.Fatalf("unexpected changes: %+v", data.Changes)
+			}
+			query := url.Values{
+				"working":    {strconv.FormatBool(data.Target.Working)},
+				"oid":        {data.Target.OID},
+				"generation": {data.Generation},
+			}
+			if len(data.Changes) == 0 {
+				query.Set("changes", "false")
+			}
+			tree := f.get(f.base + "/tree?" + query.Encode())
+			var result struct{ Nodes []browse.Node }
+			if tree.Code != http.StatusOK || json.Unmarshal(tree.Body.Bytes(), &result) != nil {
+				t.Fatalf("tree = %d: %s", tree.Code, tree.Body.String())
+			}
+			if len(result.Nodes) != 1 || result.Nodes[0].Path != "tracked.txt" || result.Nodes[0].Change != tc.change {
+				t.Fatalf("unexpected tree: %+v", result.Nodes)
+			}
+		})
+	}
 }
 
 // TestBrowserViewStalenessFollowsTarget keeps the worktree changing under

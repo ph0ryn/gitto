@@ -242,7 +242,8 @@ func (b *browser) view(w http.ResponseWriter, r *http.Request, state *viewReposi
 	ctx := r.Context()
 	q := r.URL.Query()
 	generation := b.generation(state)
-	target, err := browse.Resolve(ctx, state.repo, browse.Selector{Kind: q.Get("kind"), Name: q.Get("name")})
+	selector := browse.Selector{Kind: q.Get("kind"), Name: q.Get("name")}
+	target, err := browse.Resolve(ctx, state.repo, selector)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
 		return
@@ -255,16 +256,12 @@ func (b *browser) view(w http.ResponseWriter, r *http.Request, state *viewReposi
 	var changes []gitread.Change
 	if target.Working {
 		changes, err = state.repo.Status(ctx)
-		if err != nil {
-			b.readError(w, err)
-			return
-		}
-	} else {
+	} else if selector.Kind != "branch" {
 		changes, err = state.committedChanges(ctx, target)
-		if err != nil {
-			b.readError(w, err)
-			return
-		}
+	}
+	if err != nil {
+		b.readError(w, err)
+		return
 	}
 	deletedFolders, err := browse.DeletedFolders(ctx, state.repo, target, changes)
 	if err != nil {
@@ -319,12 +316,24 @@ func (b *browser) tree(w http.ResponseWriter, r *http.Request, state *viewReposi
 	if !ok {
 		return
 	}
-	dir := r.URL.Query().Get("dir")
+	q := r.URL.Query()
+	dir := q.Get("dir")
 	if dir != "" && (!fs.ValidPath(dir) || dir == ".") {
 		http.Error(w, "invalid directory", http.StatusBadRequest)
 		return
 	}
-	if !target.Working {
+	includeChanges := true
+	if q.Has("changes") {
+		var err error
+		includeChanges, err = strconv.ParseBool(q.Get("changes"))
+		if err != nil {
+			http.Error(w, "invalid changes option", http.StatusBadRequest)
+			return
+		}
+	}
+	if !includeChanges {
+		changes = nil
+	} else if !target.Working {
 		fixed, err := state.committedChanges(r.Context(), target)
 		if err != nil {
 			b.readError(w, err)

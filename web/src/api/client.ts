@@ -197,6 +197,8 @@ export type Side = (typeof SIDES)[number];
 
 export type TreeQuery = TargetParams & {
   readonly dir: string;
+  /** Whether to include change markers. Defaults to true. */
+  readonly changes?: boolean;
 };
 
 export type HistoryQuery = {
@@ -317,6 +319,7 @@ export function viewURL(workspaceId: string, query: SelectorParams): string {
 export function treeURL(workspaceId: string, query: TreeQuery): string {
   return withQuery(workspaceURL(workspaceId, "tree"), [
     ["dir", query.dir],
+    ["changes", query.changes?.toString()],
     ...targetEntries(query),
   ]);
 }

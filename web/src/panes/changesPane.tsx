@@ -284,7 +284,7 @@ function EmptyState({ working, browsingBranch }: { working: boolean; browsingBra
 }
 
 export function ChangesPane({
-  changes: revisionChanges,
+  changes,
   deletedFolders = [],
   working,
   browsingBranch = false,
@@ -292,7 +292,6 @@ export function ChangesPane({
   selectedComparison,
   onSelect,
 }: ChangesPaneProps) {
-  const changes = browsingBranch ? [] : revisionChanges;
   const groups = changeGroups(changes, working);
 
   return (

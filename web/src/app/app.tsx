@@ -56,7 +56,6 @@ import type {
   Ref,
   SearchResult,
   Side,
-  TargetParams,
   ViewPayload,
 } from "../api/client";
 import type { Change } from "../panes/changesPane";
@@ -346,12 +345,12 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
     if (missing.length === 0) return;
 
     const controller = new AbortController();
-    const target = targetParams(snapshot.view);
-    const generation = snapshot.view.generation;
+    const view = snapshot.view;
+    const generation = view.generation;
     void (async () => {
       try {
         const reads = await Promise.all(
-          missing.map((dir) => readTree(client, target, dir, controller.signal)),
+          missing.map((dir) => readTree(client, view, dir, controller.signal)),
         );
         if (controller.signal.aborted) return;
         setSnapshot((current) => {
@@ -813,9 +812,8 @@ async function loadSnapshot(
       const payload = await client.view(selectorParams(selection.revision), signal);
       const view = normalizeView(payload);
       const adjusted = adjustSelection(selection, view, revisionPicker);
-      const target = targetParams(view);
       const reads = await Promise.all(
-        directories.map((dir) => readTree(client, target, dir, signal)),
+        directories.map((dir) => readTree(client, view, dir, signal)),
       );
       const trees = new Map<string, readonly FileNode[]>();
       const treeErrors = new Map<string, string>();
@@ -840,12 +838,13 @@ async function loadSnapshot(
  */
 async function readTree(
   client: ApiClient,
-  target: TargetParams,
+  view: ViewPayload,
   dir: string,
   signal: AbortSignal,
 ): Promise<TreeRead> {
   try {
-    const tree = await client.tree({ ...target, dir }, signal);
+    const changes = view.changes.length === 0 ? false : undefined;
+    const tree = await client.tree({ ...targetParams(view), dir, changes }, signal);
     return { dir, nodes: tree.nodes ?? [] };
   } catch (error) {
     if (isAbort(error) || isStale(error)) throw error;

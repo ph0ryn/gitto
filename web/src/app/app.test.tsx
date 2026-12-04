@@ -517,33 +517,55 @@ describe("revision selection", () => {
   it("shows the branch tree before showing changes for the selected commit", async () => {
     setLocation(WORKSPACE);
     const user = userEvent.setup();
-    const { client, view, diff } = harness();
+    const { client, view, tree, diff } = harness();
+    tree.mockImplementation(async ({ dir, changes }) => ({
+      nodes: (dir === "src" ? srcNodes : rootNodes).map((node) =>
+        changes !== false && (node.path === "src" || node.path === "src/main.ts")
+          ? { ...node, change: "modified" }
+          : node,
+      ),
+    }));
     const refs = [
       { name: "main", kind: "branch" },
       { name: "feature", kind: "branch" },
     ] as const;
     view.mockImplementation(async ({ kind, name }) =>
-      (kind === "branch" && name === "feature") || kind === "commit"
+      kind === "commit"
         ? fixedView({
             refs,
-            changes: [{ path: "README.md", kind: "modified", comparison: "committed" }],
+            changes: [{ path: "src/main.ts", kind: "modified", comparison: "committed" }],
           })
-        : workingView({ refs }),
+        : kind === "branch" && name === "feature"
+          ? fixedView({ refs })
+          : workingView({ refs, changes: tracked }),
     );
     render(<App createClient={() => client} />);
 
+    const files = await screen.findByRole("complementary", { name: "File tree" });
+    const folder = within(files).getByRole("button", { name: /^src$/ });
+    expect(folder).toHaveAttribute("data-change", "modified");
     await user.click(await screen.findByRole("button", { name: "Revision: main" }));
     await user.click(screen.getByRole("button", { name: "feature" }));
     const changes = screen.getByRole("complementary", { name: "Changed files" });
     expect(await within(changes).findByText("No commit selected")).toBeInTheDocument();
-    expect(within(changes).queryByRole("button", { name: /README.md/ })).not.toBeInTheDocument();
+    expect(within(changes).queryByRole("button", { name: /main\.ts/ })).not.toBeInTheDocument();
+    expect(folder).not.toHaveAttribute("data-change");
+    await user.click(folder);
+    expect(await within(files).findByRole("button", { name: "main.ts" })).not.toHaveAttribute(
+      "data-change",
+    );
     expect(await screen.findByText("Open a file")).toBeInTheDocument();
     const params = new URLSearchParams(window.location.search);
     expect(params.get("rev")).toBe("branch:feature");
     expect(params.has("view")).toBe(false);
     expect(diff).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: /Fix the bug/ }));
-    expect(await within(changes).findByRole("button", { name: /README.md/ })).toBeInTheDocument();
+    expect(await within(changes).findByRole("button", { name: /main\.ts/ })).toBeInTheDocument();
+    expect(folder).toHaveAttribute("data-change", "modified");
+    expect(within(files).getByRole("button", { name: "main.ts" })).toHaveAttribute(
+      "data-change",
+      "modified",
+    );
     expect(
       await screen.findByRole("heading", { name: `${OTHER.slice(0, 8)} changes` }),
     ).toBeInTheDocument();
