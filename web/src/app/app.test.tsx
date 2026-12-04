@@ -494,6 +494,61 @@ describe("progressive loading", () => {
 });
 
 describe("revision selection", () => {
+  it("reopens the selected commit diff if reloaded before the commit is read", async () => {
+    setLocation(`${WORKSPACE}?rev=HEAD`);
+    const { client, view } = harness();
+    const pending = deferred<ViewPayload>();
+    view.mockImplementation(async ({ kind }) =>
+      kind === "commit" ? pending.promise : workingView(),
+    );
+    const app = render(<App createClient={() => client} />);
+    await userEvent.setup().click(await screen.findByRole("button", { name: /Fix the bug/ }));
+    expect(new URLSearchParams(window.location.search).get("rev")).toBe(`commit:${OTHER}`);
+
+    app.unmount();
+    pending.resolve(fixedView());
+    render(<App createClient={() => client} />);
+
+    expect(
+      await screen.findByRole("heading", { name: `${OTHER.slice(0, 8)} changes` }),
+    ).toBeInTheDocument();
+  });
+
+  it("shows the branch tree before showing changes for the selected commit", async () => {
+    setLocation(WORKSPACE);
+    const user = userEvent.setup();
+    const { client, view, diff } = harness();
+    const refs = [
+      { name: "main", kind: "branch" },
+      { name: "feature", kind: "branch" },
+    ] as const;
+    view.mockImplementation(async ({ kind, name }) =>
+      (kind === "branch" && name === "feature") || kind === "commit"
+        ? fixedView({
+            refs,
+            changes: [{ path: "README.md", kind: "modified", comparison: "committed" }],
+          })
+        : workingView({ refs }),
+    );
+    render(<App createClient={() => client} />);
+
+    await user.click(await screen.findByRole("button", { name: "Revision: main" }));
+    await user.click(screen.getByRole("button", { name: "feature" }));
+    const changes = screen.getByRole("complementary", { name: "Changed files" });
+    expect(await within(changes).findByText("No commit selected")).toBeInTheDocument();
+    expect(within(changes).queryByRole("button", { name: /README.md/ })).not.toBeInTheDocument();
+    expect(await screen.findByText("Open a file")).toBeInTheDocument();
+    const params = new URLSearchParams(window.location.search);
+    expect(params.get("rev")).toBe("branch:feature");
+    expect(params.has("view")).toBe(false);
+    expect(diff).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: /Fix the bug/ }));
+    expect(await within(changes).findByRole("button", { name: /README.md/ })).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { name: `${OTHER.slice(0, 8)} changes` }),
+    ).toBeInTheDocument();
+  });
+
   it("freezes the history origin and shows the whole commit diff", async () => {
     setLocation(`${WORKSPACE}?rev=HEAD`);
     const { client, view, history, diff } = harness();
@@ -536,19 +591,11 @@ describe("revision selection", () => {
     expect(within(commitsHeading).getByText("72")).toBeInTheDocument();
   });
 
-  it("opens the latest commit of the branch the history came from", async () => {
+  it("returns to the history branch at its latest tip and clears the Viewer", async () => {
     const tip = "c".repeat(40);
     setLocation(`${WORKSPACE}?rev=branch:feature`);
     const { client, view, history, diff } = harness();
-    view.mockImplementation(async (query) => {
-      if (query.kind === "branch") return fixedView();
-      if (query.kind === "expression" && query.name === "refs/heads/feature") {
-        return fixedView({
-          target: { working: false, oid: tip, head: { oid: HEAD, branch: "main" } },
-        });
-      }
-      return fixedView();
-    });
+    view.mockResolvedValue(fixedView());
     history.mockImplementation(async ({ oid }) => ({
       commits: oid === tip ? [{ ...commit, oid: tip, subject: "New tip" }, commit] : [commit],
       total: oid === tip ? 2 : 1,
@@ -565,33 +612,34 @@ describe("revision selection", () => {
     await userEvent.setup().click(await screen.findByRole("button", { name: "README.md" }));
     await screen.findByRole("heading", { name: "README.md" });
     expect(new URLSearchParams(window.location.search).get("historyBranch")).toBe("feature");
-    await userEvent.setup().click(await screen.findByRole("button", { name: "Go to branch tip" }));
+    view.mockImplementation(async (query) =>
+      query.kind === "branch" && query.name === "feature"
+        ? fixedView({ target: { working: false, oid: tip, head: { oid: HEAD, branch: "main" } } })
+        : fixedView(),
+    );
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Back to branch" }));
 
-    expect(
-      await screen.findByRole("heading", { name: `${tip.slice(0, 8)} changes` }),
-    ).toBeInTheDocument();
     const params = new URLSearchParams(window.location.search);
-    expect(params.get("rev")).toBe(`commit:${tip}`);
-    expect(params.get("view")).toBe("diff");
-    expect(params.get("compare")).toBe("committed");
+    expect(params.get("rev")).toBe("branch:feature");
+    expect(params.has("view")).toBe(false);
+    expect(params.has("compare")).toBe(false);
+    expect(params.has("path")).toBe(false);
     expect(await screen.findByRole("button", { name: /New tip/ })).toHaveAttribute(
       "aria-pressed",
-      "true",
+      "false",
     );
-    expect(diff).toHaveBeenCalledWith(
-      expect.objectContaining({ oid: tip, working: false, compare: "committed" }),
-      expect.anything(),
-    );
+    expect(screen.getByText("Open a file")).toBeInTheDocument();
+    expect(diff).not.toHaveBeenCalledWith(expect.objectContaining({ oid: tip }), expect.anything());
   });
 
-  it("offers no branch tip for commit links without a branch", async () => {
+  it("hides Back to branch for commit links without a branch", async () => {
     setLocation(`${WORKSPACE}?rev=commit:${OTHER}&history=${HEAD}`);
     const { client, view } = harness();
     view.mockResolvedValue(fixedView());
     render(<App createClient={() => client} />);
 
     await screen.findByRole("button", { name: /Fix the bug/ });
-    expect(screen.queryByRole("button", { name: "Go to branch tip" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Back to branch" })).not.toBeInTheDocument();
   });
 
   it("replaces an expression with its commit without pushing a history entry", async () => {

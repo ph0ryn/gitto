@@ -338,10 +338,11 @@ describe("history semantics", () => {
       line: 9,
     };
     expect(selectHistoryCommit(selection, OTHER, target)).toEqual({
-      ...selection,
       revision: { kind: "commit", oid: OTHER },
       history: { kind: "commit", oid: HEAD },
       historyBranch: "main",
+      view: "diff",
+      compare: "committed",
     });
     expect(
       selectHistoryCommit({ ...selection, history: { kind: "commit", oid: SHA256 } }, OTHER, target)

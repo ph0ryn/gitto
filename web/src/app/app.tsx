@@ -35,7 +35,6 @@ import { FilesPane } from "../panes/filesPane";
 import { HistoryPane } from "../panes/historyPane";
 import { ViewerPane } from "../panes/viewerPane";
 import {
-  branchForHistory,
   defaultCompare,
   historyOid,
   normalizeRevision,
@@ -559,14 +558,11 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
 
   function selectCommit(commit: HistoryCommit) {
     if (current === undefined || view === undefined) return;
-    navigate(selectHistoryCommit(current, commit.oid, view.target), true);
+    navigate(selectHistoryCommit(current, commit.oid, view.target));
   }
 
   function openBranchTip(branch: string) {
-    navigate(
-      { revision: { kind: "expression", name: `refs/heads/${branch}` }, historyBranch: branch },
-      true,
-    );
+    navigate({ revision: { kind: "branch", name: branch } });
   }
 
   function startSearch(query: string) {
@@ -679,7 +675,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
   // successful content until the matching refresh is committed.
   const navigation = selection ?? committed;
   const picker = revisionPickerState(snapshot.view, navigation.revision);
-  const historyBranch = branchForHistory(committed, snapshot.view.target);
+  const historyBranch = committed.revision.kind === "commit" ? committed.historyBranch : undefined;
   const notice = eventError ?? historyError;
 
   return (
@@ -740,6 +736,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
             deletedFolders={snapshot.view.deletedFolders}
             changes={snapshot.view.changes}
             working={snapshot.view.target.working}
+            browsingBranch={committed.revision.kind === "branch" && !snapshot.view.target.working}
             selectedPath={navigation.path}
             selectedComparison={navigation.compare}
             onSelect={selectChange}
@@ -885,8 +882,8 @@ function normalizeSearch(search: SearchResult): SearchResult {
 }
 
 /**
- * The selection a resolved target implies. A revision change shows the whole
- * diff of a fixed commit and otherwise returns to an empty Viewer; an
+ * The selection a resolved target implies. Selecting a branch or worktree
+ * clears the Viewer. Selecting a fixed revision opens its whole diff. An
  * expression becomes the commit it resolved to; a comparison that only exists
  * on one side of the worktree/commit distinction is mapped to the other.
  */
@@ -898,7 +895,9 @@ function adjustSelection(
   const revision = normalizeRevision(selection.revision, view.target);
   if (revisionPicker) {
     const base = { ...withoutViewer(selection), revision };
-    return view.target.working ? base : { ...base, view: "diff", compare: "committed" };
+    return revision.kind === "branch" || view.target.working
+      ? base
+      : { ...base, view: "diff", compare: "committed" };
   }
   const compare = normalizeCompare(selection.compare, view.target.working);
   const adjusted = { ...selection, revision };

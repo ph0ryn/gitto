@@ -233,12 +233,12 @@ export function branchForHistory(selection: Selection, target: Target): string |
  * paging and the tab's place stay stable during the commit view.
  */
 export function selectHistoryCommit(selection: Selection, oid: string, target: Target): Selection {
-  const historyBranch = branchForHistory(selection, target);
   return {
-    ...selection,
     revision: { kind: "commit", oid },
     history: historyBase(selection, target),
-    historyBranch,
+    historyBranch: branchForHistory(selection, target),
+    view: "diff",
+    compare: "committed",
   };
 }
 

@@ -14,6 +14,7 @@ export type ChangesPaneProps = {
   deletedFolders?: readonly string[];
   changes: readonly Change[];
   working: boolean;
+  browsingBranch?: boolean;
   selectedPath?: string;
   selectedComparison?: string;
   onSelect: (change: Change) => void;
@@ -265,7 +266,15 @@ function ChangeTree({
   );
 }
 
-function EmptyState({ working }: { working: boolean }) {
+function EmptyState({ working, browsingBranch }: { working: boolean; browsingBranch: boolean }) {
+  if (browsingBranch) {
+    return (
+      <div className="empty-state">
+        <strong>No commit selected</strong>
+        <p>Select a commit to view its changes.</p>
+      </div>
+    );
+  }
   return (
     <div className="empty-state">
       <strong>No changes</strong>
@@ -275,13 +284,15 @@ function EmptyState({ working }: { working: boolean }) {
 }
 
 export function ChangesPane({
-  changes,
+  changes: revisionChanges,
   deletedFolders = [],
   working,
+  browsingBranch = false,
   selectedPath,
   selectedComparison,
   onSelect,
 }: ChangesPaneProps) {
+  const changes = browsingBranch ? [] : revisionChanges;
   const groups = changeGroups(changes, working);
 
   return (
@@ -292,7 +303,7 @@ export function ChangesPane({
       </div>
       <div className="pane-scroll changes-list">
         {groups.length === 0 ? (
-          <EmptyState working={working} />
+          <EmptyState working={working} browsingBranch={browsingBranch} />
         ) : (
           groups.map((group) => {
             const count = fileCount(group.changes);

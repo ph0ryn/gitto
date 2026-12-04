@@ -85,17 +85,17 @@ describe("HistoryPane commits", () => {
 });
 
 describe("HistoryPane controls", () => {
-  it("opens the branch tip when available", async () => {
+  it("returns to the branch when available", async () => {
     const onBranchTip = vi.fn();
     renderPane({ onBranchTip });
 
-    await userEvent.setup().click(screen.getByRole("button", { name: "Go to branch tip" }));
+    await userEvent.setup().click(screen.getByRole("button", { name: "Back to branch" }));
     expect(onBranchTip).toHaveBeenCalledTimes(1);
   });
 
-  it("hides the branch tip button when unavailable", () => {
+  it("hides Back to branch when unavailable", () => {
     renderPane();
-    expect(screen.queryByRole("button", { name: "Go to branch tip" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Back to branch" })).not.toBeInTheDocument();
   });
 
   it("loads another page only when more commits exist", async () => {

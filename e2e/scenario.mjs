@@ -6,8 +6,8 @@
  * the initial commit by full object ID, so it must not show the uncommitted
  * edits even while HEAD still names that commit. The test then stages and
  * commits from outside the browser. Tab A must catch up without a reload; tab
- * B must keep its commit text, its selected line and its URL. Its Go to branch
- * tip button opens the latest commit of the separate branch it was browsing.
+ * B must keep its commit text, its selected line and its URL. Its Back to branch
+ * button returns to the separate branch it was browsing.
  *
  * Assertions use the user-visible controls and the URL. Playwright Core drives
  * the system Chrome resolved by chrome.mjs; it never downloads a browser.
@@ -265,6 +265,13 @@ export async function runScenario({ url, baseOrigin, fixture, chromePath, artifa
       timeout: 15_000,
     });
 
+    // Returning to the checked-out branch restores the working changes.
+    await working.getByRole("button", { name: /initial commit/ }).click();
+    await stableRow.waitFor({ state: "hidden" });
+    await working.getByRole("button", { name: "Back to branch", exact: true }).click();
+    await stableRow.waitFor({ state: "visible" });
+    assert.equal(new URL(working.url()).searchParams.get("rev"), "branch:main");
+
     // Advance the branch tab B came from without changing the worktree's HEAD.
     const featureTip = (
       await git(fixture.root, [
@@ -279,15 +286,33 @@ export async function runScenario({ url, baseOrigin, fixture, chromePath, artifa
     await git(fixture.root, ["update-ref", "refs/heads/feature", featureTip]);
     assert.notEqual(featureTip, external.commit);
 
-    await fixed.getByRole("button", { name: "Go to branch tip", exact: true }).click();
+    await fixed.getByRole("button", { name: "Back to branch", exact: true }).click();
     await waitFor(
-      async () => new URL(fixed.url()).searchParams.get("rev") === `commit:${featureTip}`,
-      "Go to branch tip opens the latest feature commit",
+      async () => new URL(fixed.url()).searchParams.get("rev") === "branch:feature",
+      "Back to branch returns to the feature branch",
     );
-    await fixed
-      .getByRole("heading", { name: `${featureTip.slice(0, 8)} changes`, exact: true })
-      .waitFor({ state: "visible" });
-    await fixed.getByRole("button", { name: /feature tip/, pressed: true }).waitFor();
+    await fixed.getByRole("button", { name: /feature tip/, pressed: false }).waitFor();
+    await fixed.getByText("Open a file", { exact: true }).waitFor({ state: "visible" });
+
+    // The picker switches branches without opening the tip's diff.
+    await working.getByRole("button", { name: "Revision: main", exact: true }).click();
+    await working.getByRole("button", { name: "feature", exact: true }).click();
+    await working.getByRole("button", { name: /feature tip/, pressed: false }).waitFor();
+    await working.getByText("Open a file", { exact: true }).waitFor({ state: "visible" });
+    const branchChanges = working.getByRole("complementary", { name: "Changed files" });
+    const commitChange = branchChanges.getByRole("button", {
+      name: rowName(partial, "Commit"),
+      exact: true,
+    });
+    await branchChanges.getByText("No commit selected").waitFor({ state: "visible" });
+    assert.equal(await commitChange.count(), 0);
+    assert.equal(new URL(working.url()).searchParams.get("rev"), "branch:feature");
+    await working.getByRole("button", { name: /feature tip/, pressed: false }).click();
+    await commitChange.waitFor({ state: "visible" });
+    await working.getByRole("heading", { name: `${featureTip.slice(0, 8)} changes` }).waitFor();
+    await working.getByRole("table", { name: `${partial} diff` }).waitFor();
+    assert.equal(new URL(working.url()).searchParams.get("rev"), `commit:${featureTip}`);
+
     const fileOpenStarted = performance.now();
     await fixed
       .getByRole("complementary", { name: "File tree" })
@@ -296,7 +321,7 @@ export async function runScenario({ url, baseOrigin, fixture, chromePath, artifa
     const tipText = await codeText(fixed);
     const fileOpenMs = Math.round(performance.now() - fileOpenStarted);
     assert.equal(tipText, await fixture.show(featureTip, partial));
-    assert.equal(new URL(fixed.url()).searchParams.get("historyBranch"), "feature");
+    assert.equal(new URL(fixed.url()).searchParams.get("rev"), "branch:feature");
     assert.equal(
       await fixed.getByRole("button", { name: rowName(stable, "Unstaged"), exact: true }).count(),
       0,

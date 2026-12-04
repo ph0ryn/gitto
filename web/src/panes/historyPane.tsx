@@ -47,7 +47,7 @@ export function HistoryPane({
         <h2>Commits</h2>
         {onBranchTip === undefined ? null : (
           <button type="button" className="branch-tip" onClick={onBranchTip} disabled={loading}>
-            Go to branch tip
+            Back to branch
           </button>
         )}
         {total === undefined ? null : <span>{total}</span>}
