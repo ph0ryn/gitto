@@ -18,11 +18,10 @@ export type HistoryPaneProps = {
   commits: readonly HistoryCommit[];
   total?: number;
   selectedOID?: string;
-  canReturnToHead: boolean;
   hasMore: boolean;
   loading: boolean;
   onSelect: (commit: HistoryCommit) => void;
-  onHead: () => void;
+  onBranchTip?: () => void;
   onMore: () => void;
 };
 
@@ -36,22 +35,21 @@ export function HistoryPane({
   commits,
   total,
   selectedOID,
-  canReturnToHead,
   hasMore,
   loading,
   onSelect,
-  onHead,
+  onBranchTip,
   onMore,
 }: HistoryPaneProps) {
   return (
     <aside className="history-column" aria-label="Commit history">
       <div className="column-heading">
         <h2>Commits</h2>
-        {canReturnToHead ? (
-          <button type="button" className="back-to-head" onClick={onHead} disabled={loading}>
-            Back to HEAD
+        {onBranchTip === undefined ? null : (
+          <button type="button" className="branch-tip" onClick={onBranchTip} disabled={loading}>
+            Go to branch tip
           </button>
-        ) : null}
+        )}
         {total === undefined ? null : <span>{total}</span>}
       </div>
       <div className="pane-scroll history-content">

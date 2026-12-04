@@ -27,11 +27,9 @@ const commits: HistoryCommit[] = [
 function props(overrides: Partial<HistoryPaneProps> = {}): HistoryPaneProps {
   return {
     commits,
-    canReturnToHead: false,
     hasMore: false,
     loading: false,
     onSelect: vi.fn(),
-    onHead: vi.fn(),
     onMore: vi.fn(),
     ...overrides,
   };
@@ -87,17 +85,17 @@ describe("HistoryPane commits", () => {
 });
 
 describe("HistoryPane controls", () => {
-  it("returns to HEAD only when the caller allows it", async () => {
-    const onHead = vi.fn();
-    renderPane({ canReturnToHead: true, onHead });
+  it("opens the branch tip when available", async () => {
+    const onBranchTip = vi.fn();
+    renderPane({ onBranchTip });
 
-    await userEvent.setup().click(screen.getByRole("button", { name: "Back to HEAD" }));
-    expect(onHead).toHaveBeenCalledTimes(1);
+    await userEvent.setup().click(screen.getByRole("button", { name: "Go to branch tip" }));
+    expect(onBranchTip).toHaveBeenCalledTimes(1);
   });
 
-  it("hides Back to HEAD when not allowed", () => {
-    renderPane({ canReturnToHead: false });
-    expect(screen.queryByRole("button", { name: "Back to HEAD" })).not.toBeInTheDocument();
+  it("hides the branch tip button when unavailable", () => {
+    renderPane();
+    expect(screen.queryByRole("button", { name: "Go to branch tip" })).not.toBeInTheDocument();
   });
 
   it("loads another page only when more commits exist", async () => {
@@ -114,7 +112,7 @@ describe("HistoryPane controls", () => {
   });
 
   it("disables commit and paging controls while loading", () => {
-    renderPane({ canReturnToHead: true, hasMore: true, loading: true });
+    renderPane({ onBranchTip: vi.fn(), hasMore: true, loading: true });
 
     for (const button of screen.getAllByRole("button")) expect(button).toBeDisabled();
   });

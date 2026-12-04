@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  backToHead,
+  branchForHistory,
   defaultCompare,
   diffQuery,
   fileQuery,
@@ -70,6 +70,7 @@ describe("URL selection", () => {
     {
       revision: { kind: "commit", oid: HEAD },
       history: { kind: "commit", oid: HEAD },
+      historyBranch: "feature/日本語",
       view: "diff",
       path: "src/new name.ts",
       oldPath: "src/old name.ts",
@@ -340,6 +341,7 @@ describe("history semantics", () => {
       ...selection,
       revision: { kind: "commit", oid: OTHER },
       history: { kind: "commit", oid: HEAD },
+      historyBranch: "main",
     });
     expect(
       selectHistoryCommit({ ...selection, history: { kind: "commit", oid: SHA256 } }, OTHER, target)
@@ -347,27 +349,30 @@ describe("history semantics", () => {
     ).toEqual({ kind: "commit", oid: SHA256 });
   });
 
-  it("returns to HEAD with the history base on HEAD", () => {
+  it("only uses a branch known from the selection or the active HEAD", () => {
+    expect(branchForHistory({ revision: { kind: "head" } }, unborn)).toBeUndefined();
     expect(
-      backToHead({
-        revision: { kind: "commit", oid: OTHER },
-        history: { kind: "commit", oid: OTHER },
-        view: "diff",
-        path: "src/a.ts",
-        compare: "committed",
-        side: "old",
-        query: "needle",
-        line: 4,
-      }),
-    ).toEqual({
-      revision: { kind: "head" },
-      history: { kind: "head" },
-      view: "diff",
-      path: "src/a.ts",
-      compare: "committed",
-      side: "old",
-      query: "needle",
-      line: 4,
-    });
+      branchForHistory({ revision: { kind: "branch", name: "main" } }, unborn),
+    ).toBeUndefined();
+    expect(
+      branchForHistory(
+        { revision: { kind: "implicit" } },
+        {
+          ...target,
+          head: { oid: HEAD, branch: "" },
+        },
+      ),
+    ).toBeUndefined();
+    expect(branchForHistory({ revision: { kind: "tag", name: "main" } }, fixed)).toBeUndefined();
+    expect(branchForHistory({ revision: { kind: "commit", oid: OTHER } }, fixed)).toBeUndefined();
+    expect(
+      branchForHistory(
+        {
+          revision: { kind: "commit", oid: OTHER },
+          historyBranch: "feature",
+        },
+        fixed,
+      ),
+    ).toBe("feature");
   });
 });

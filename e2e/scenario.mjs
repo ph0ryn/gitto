@@ -6,8 +6,8 @@
  * the initial commit by full object ID, so it must not show the uncommitted
  * edits even while HEAD still names that commit. The test then stages and
  * commits from outside the browser. Tab A must catch up without a reload; tab
- * B must keep its commit text, its selected line and its URL. Tab B's Back to
- * HEAD returns it to the live worktree.
+ * B must keep its commit text, its selected line and its URL. Its Go to branch
+ * tip button opens the latest commit of the separate branch it was browsing.
  *
  * Assertions use the user-visible controls and the URL. Playwright Core drives
  * the system Chrome resolved by chrome.mjs; it never downloads a browser.
@@ -18,6 +18,7 @@ import assert from "node:assert/strict";
 import { chromium } from "playwright-core";
 
 import { CHROME_ARGS } from "./lib/chrome.mjs";
+import { git } from "./lib/fixture.mjs";
 import {
   assertDaemonOwnership,
   assertPortFree,
@@ -95,6 +96,8 @@ export async function runScenario({ url, baseOrigin, fixture, chromePath, artifa
   });
   const fixedUrl = urlFor(url, {
     rev: `commit:${fixture.initialCommit}`,
+    history: fixture.initialCommit,
+    historyBranch: "feature",
     view: "file",
     path: partial,
     compare: "committed",
@@ -108,6 +111,7 @@ export async function runScenario({ url, baseOrigin, fixture, chromePath, artifa
   });
 
   try {
+    await git(fixture.root, ["branch", "feature", fixture.initialCommit]);
     const context = await browser.newContext({ serviceWorkers: "block" });
     // Guarantee no test-runtime network: only this run's loopback origin may be
     // fetched. Anything else is aborted and reported.
@@ -261,30 +265,41 @@ export async function runScenario({ url, baseOrigin, fixture, chromePath, artifa
       timeout: 15_000,
     });
 
-    // ---- Back to HEAD on tab B. -------------------------------------------
-    await fixed.getByRole("button", { name: "Back to HEAD", exact: true }).click();
+    // Advance the branch tab B came from without changing the worktree's HEAD.
+    const featureTip = (
+      await git(fixture.root, [
+        "commit-tree",
+        `${external.commit}^{tree}`,
+        "-p",
+        fixture.initialCommit,
+        "-m",
+        "feature tip",
+      ])
+    ).trim();
+    await git(fixture.root, ["update-ref", "refs/heads/feature", featureTip]);
+    assert.notEqual(featureTip, external.commit);
+
+    await fixed.getByRole("button", { name: "Go to branch tip", exact: true }).click();
     await waitFor(
-      async () => new URL(fixed.url()).searchParams.get("rev") === "HEAD",
-      "Back to HEAD selects the live HEAD",
+      async () => new URL(fixed.url()).searchParams.get("rev") === `commit:${featureTip}`,
+      "Go to branch tip opens the latest feature commit",
     );
-    await fixed.getByRole("button", { name: rowName(stable, "Unstaged"), exact: true }).waitFor({
-      state: "visible",
-      timeout: 20_000,
-    });
+    await fixed
+      .getByRole("heading", { name: `${featureTip.slice(0, 8)} changes`, exact: true })
+      .waitFor({ state: "visible" });
+    await fixed.getByRole("button", { name: /feature tip/, pressed: true }).waitFor();
     const fileOpenStarted = performance.now();
     await fixed
       .getByRole("complementary", { name: "File tree" })
       .getByRole("button", { name: "partial.txt", exact: true })
       .click();
-    const liveText = await codeText(fixed);
+    const tipText = await codeText(fixed);
     const fileOpenMs = Math.round(performance.now() - fileOpenStarted);
-    assert.match(liveText, /gamma-disk/);
+    assert.equal(tipText, await fixture.show(featureTip, partial));
+    assert.equal(new URL(fixed.url()).searchParams.get("historyBranch"), "feature");
     assert.equal(
-      await fixed
-        .getByRole("button", { name: rowName(partial, "Staged"), exact: true })
-        .count(),
+      await fixed.getByRole("button", { name: rowName(stable, "Unstaged"), exact: true }).count(),
       0,
-      "the returned live view must not resurrect the committed staged change",
     );
 
     return {

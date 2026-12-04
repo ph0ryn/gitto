@@ -952,7 +952,7 @@ summary.tree-row::-webkit-details-marker {
 .history-column .column-heading h2 {
   margin-right: auto;
 }
-.back-to-head {
+.branch-tip {
   flex-shrink: 0;
   min-height: 30px;
   padding: 4px 8px;
@@ -962,7 +962,7 @@ summary.tree-row::-webkit-details-marker {
   color: var(--ink);
   font-size: 11px;
 }
-.back-to-head:hover {
+.branch-tip:hover {
   background: var(--hover);
 }
 .empty-state,

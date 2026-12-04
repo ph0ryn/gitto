@@ -80,6 +80,7 @@ export type HistoryBase =
 export type Selection = {
   readonly revision: Revision;
   readonly history?: HistoryBase;
+  readonly historyBranch?: string;
   readonly view?: ViewKind;
   readonly path?: string;
   readonly oldPath?: string;
@@ -116,6 +117,7 @@ export function parseSelection(search: string | URLSearchParams): Selection {
   const params = typeof search === "string" ? new URLSearchParams(search) : search;
   const revision = parseRevision(params.get("rev"));
   const history = parseHistory(params.get("history"));
+  const historyBranch = textParam(params, "historyBranch");
   const view = parseView(params.get("view"));
   const compare = parseComparison(params.get("compare"));
   const side = parseSide(params.get("side"));
@@ -126,6 +128,7 @@ export function parseSelection(search: string | URLSearchParams): Selection {
   return {
     revision,
     ...(history === undefined ? {} : { history }),
+    ...(historyBranch === undefined ? {} : { historyBranch }),
     ...(view === undefined ? {} : { view }),
     ...(path === undefined ? {} : { path }),
     ...(oldPath === undefined ? {} : { oldPath }),
@@ -141,6 +144,7 @@ export function serializeSelection(selection: Selection): URLSearchParams {
   const params = new URLSearchParams();
   writeRevision(params, selection.revision);
   if (selection.history !== undefined) writeHistory(params, selection.history);
+  if (selection.historyBranch !== undefined) params.set("historyBranch", selection.historyBranch);
   if (selection.view !== undefined) params.set("view", selection.view);
   if (selection.path !== undefined) params.set("path", selection.path);
   if (selection.compare !== undefined) params.set("compare", selection.compare);
@@ -214,21 +218,28 @@ export function historyOid(selection: Selection, target: Target): string {
   return base.kind === "head" ? target.head.oid : base.oid;
 }
 
+/** The local branch whose tip can be opened from the current history. */
+export function branchForHistory(selection: Selection, target: Target): string | undefined {
+  if (target.oid === "") return undefined;
+  if (selection.revision.kind === "branch") return selection.revision.name;
+  if (selection.revision.kind === "head" || selection.revision.kind === "implicit") {
+    return target.head.branch || undefined;
+  }
+  return selection.historyBranch;
+}
+
 /**
  * Select a commit from the History pane while freezing the list's base, so
  * paging and the tab's place stay stable during the commit view.
  */
 export function selectHistoryCommit(selection: Selection, oid: string, target: Target): Selection {
+  const historyBranch = branchForHistory(selection, target);
   return {
     ...selection,
     revision: { kind: "commit", oid },
     history: historyBase(selection, target),
+    historyBranch,
   };
-}
-
-/** Return to the live HEAD; the history list starts at HEAD again. */
-export function backToHead(selection: Selection): Selection {
-  return { ...selection, revision: { kind: "head" }, history: { kind: "head" } };
 }
 
 /**

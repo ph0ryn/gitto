@@ -35,7 +35,7 @@ import { FilesPane } from "../panes/filesPane";
 import { HistoryPane } from "../panes/historyPane";
 import { ViewerPane } from "../panes/viewerPane";
 import {
-  backToHead,
+  branchForHistory,
   defaultCompare,
   historyOid,
   normalizeRevision,
@@ -552,9 +552,11 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
     navigate(selectHistoryCommit(current, commit.oid, view.target), true);
   }
 
-  function returnToHead() {
-    if (current === undefined) return;
-    navigate(backToHead(current), true);
+  function openBranchTip(branch: string) {
+    navigate(
+      { revision: { kind: "expression", name: `refs/heads/${branch}` }, historyBranch: branch },
+      true,
+    );
   }
 
   function startSearch(query: string) {
@@ -666,6 +668,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
   // Controls follow the URL immediately; the Viewer keeps showing the last
   // successful content until the matching refresh is committed.
   const navigation = selection ?? committed;
+  const historyBranch = branchForHistory(committed, snapshot.view.target);
   const notice = eventError ?? historyError;
 
   return (
@@ -735,11 +738,12 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
             selectedOID={
               navigation.revision.kind === "commit" ? navigation.revision.oid : undefined
             }
-            canReturnToHead={!snapshot.view.target.working}
             hasMore={history.hasMore}
             loading={history.loading}
             onSelect={selectCommit}
-            onHead={returnToHead}
+            onBranchTip={
+              historyBranch === undefined ? undefined : () => openBranchTip(historyBranch)
+            }
             onMore={loadMore}
           />
         </div>
@@ -881,10 +885,7 @@ function adjustSelection(
 ): Selection {
   const revision = normalizeRevision(selection.revision, view.target);
   if (revisionPicker) {
-    const base = {
-      revision,
-      ...(selection.history === undefined ? {} : { history: selection.history }),
-    };
+    const base = { ...withoutViewer(selection), revision };
     return view.target.working ? base : { ...base, view: "diff", compare: "committed" };
   }
   const compare = normalizeCompare(selection.compare, view.target.working);
@@ -1048,10 +1049,13 @@ function comparisonOf(value: string): Comparison | undefined {
   return COMPARISONS.find((comparison) => comparison === value);
 }
 
-function withoutViewer(selection: Selection): Selection {
+function withoutViewer(
+  selection: Selection,
+): Pick<Selection, "revision" | "history" | "historyBranch"> {
   return {
     revision: selection.revision,
-    ...(selection.history === undefined ? {} : { history: selection.history }),
+    history: selection.history,
+    historyBranch: selection.historyBranch,
   };
 }
 
@@ -1062,8 +1066,7 @@ function fileSelection(
   extra: { line?: number; side?: Side; oldPath?: string; query?: string } = {},
 ): Selection {
   return {
-    revision: base.revision,
-    ...(base.history === undefined ? {} : { history: base.history }),
+    ...withoutViewer(base),
     view: "file",
     path,
     compare,
@@ -1081,8 +1084,7 @@ function diffSelection(
   oldPath?: string,
 ): Selection {
   return {
-    revision: base.revision,
-    ...(base.history === undefined ? {} : { history: base.history }),
+    ...withoutViewer(base),
     view: "diff",
     compare,
     ...(path === undefined ? {} : { path }),
@@ -1092,8 +1094,7 @@ function diffSelection(
 
 function searchSelection(base: Selection, query: string): Selection {
   return {
-    revision: base.revision,
-    ...(base.history === undefined ? {} : { history: base.history }),
+    ...withoutViewer(base),
     view: "search",
     query,
   };
