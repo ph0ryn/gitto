@@ -337,7 +337,9 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
   const statsWorking = snapshot?.view.target.working ?? false;
   const statsOID = snapshot?.view.target.oid ?? "";
   const statsGeneration = statsWorking ? (snapshot?.view.generation ?? "") : "";
-  const statsKey = JSON.stringify([statsWorking, statsOID, statsGeneration]);
+  // A new worktree generation reloads the counts. Keep the last result
+  // visible until that read completes while still isolating different revisions.
+  const statsTargetKey = JSON.stringify([statsWorking, statsOID]);
   const hasChanges = (snapshot?.view.changes.length ?? 0) > 0;
   useEffect(() => {
     if (!hasChanges) return;
@@ -346,15 +348,15 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
     void (async () => {
       try {
         const data = await client.changeStats(target, controller.signal);
-        if (!controller.signal.aborted) setChangeStats({ key: statsKey, data });
+        if (!controller.signal.aborted) setChangeStats({ key: statsTargetKey, data });
       } catch (error) {
         if (controller.signal.aborted || isAbort(error)) return;
         if (isStale(error)) refresh();
-        else setChangeStats({ key: statsKey, data: null });
+        else setChangeStats({ key: statsTargetKey, data: null });
       }
     })();
     return () => controller.abort();
-  }, [client, hasChanges, refresh, statsGeneration, statsKey, statsOID, statsWorking]);
+  }, [client, hasChanges, refresh, statsGeneration, statsTargetKey, statsOID, statsWorking]);
 
   // Directories are read as the tree is opened. A refresh can commit a tree set
   // that was captured before a folder was expanded, so any still-missing folder
@@ -757,7 +759,7 @@ function RepositoryTab({ workspaceId, client, createSource, onClose }: Repositor
           <ChangesPane
             deletedFolders={snapshot.view.deletedFolders}
             changes={snapshot.view.changes}
-            stats={changeStats?.key === statsKey ? changeStats.data : undefined}
+            stats={changeStats?.key === statsTargetKey ? changeStats.data : undefined}
             working={snapshot.view.target.working}
             browsingBranch={committed.revision.kind === "branch" && !snapshot.view.target.working}
             selectedPath={navigation.path}

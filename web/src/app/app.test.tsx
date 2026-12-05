@@ -512,6 +512,43 @@ describe("browsing", () => {
 });
 
 describe("progressive loading", () => {
+  it("keeps unstaged line counts visible until refreshed counts arrive", async () => {
+    setLocation(WORKSPACE);
+    const { client, view } = harness();
+    const source = new FakeSource();
+    const changes = [{ ...tracked[0], comparison: "unstaged" }];
+    const next = deferred<ChangeStats>();
+    const readStats = vi
+      .fn<ApiClient["changeStats"]>()
+      .mockResolvedValueOnce({ unstaged: { "src/main.ts": { additions: 3, deletions: 1 } } })
+      .mockReturnValueOnce(next.promise);
+    view.mockResolvedValue(workingView({ changes }));
+    render(
+      <App
+        createClient={() => ({ ...client, changeStats: readStats })}
+        createSource={() => source as unknown as EventSource}
+      />,
+    );
+
+    const pane = await screen.findByRole("complementary", { name: "Changed files" });
+    const heading = within(pane).getByRole("heading", { name: "Changes" }).parentElement!;
+    const row = within(pane).getByRole("button", { name: /^src\/main\.ts diff/ });
+    const total = await within(heading).findByText("+ 3");
+    const fileCount = within(row).getByText("+ 3");
+
+    view.mockResolvedValue(workingView({ changes, generation: "srv/2" }));
+    act(() => source.onmessage?.(new MessageEvent("message", { data: '{"generation":"srv/2"}' })));
+    await waitFor(() => expect(readStats).toHaveBeenCalledTimes(2));
+    expect(total).toBeVisible();
+    expect(fileCount).toBeVisible();
+
+    await act(async () =>
+      next.resolve({ unstaged: { "src/main.ts": { additions: 6, deletions: 2 } } }),
+    );
+    expect(within(heading).getByText("+ 6")).toBeVisible();
+    expect(within(row).getByText("+ 6")).toBeVisible();
+  });
+
   it("shows Files and Changes before a slow whole commit diff arrives", async () => {
     setLocation(`${WORKSPACE}?rev=commit:${OTHER}&view=diff&compare=committed`);
     const { client, view, diff } = harness();

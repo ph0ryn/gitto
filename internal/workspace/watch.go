@@ -60,12 +60,13 @@ type Monitor struct {
 
 	mu          sync.Mutex
 	closed      bool
-	targets     map[string]*targetState // target key -> active subscriptions
-	watched     map[string]int          // watch path -> number of targets needing it
-	generations map[string]uint64       // target key -> update generation
-	pending     map[string]fsnotify.Op  // event paths and operations of the current batch
-	rescan      bool                    // the current batch rescans the whole scope
-	first       time.Time               // first event of the current batch
+	targets     map[string]*targetState         // target key -> active subscriptions
+	watched     map[string]int                  // watch path -> number of targets needing it
+	fileChanges map[string]map[string]time.Time // watched directory -> file name -> last ctime
+	generations map[string]uint64               // target key -> update generation
+	pending     map[string]fsnotify.Op          // event paths and operations of the current batch
+	rescan      bool                            // the current batch rescans the whole scope
+	first       time.Time                       // first event of the current batch
 	timer       *time.Timer
 	done        sync.WaitGroup
 	ignoreReads int // ignore snapshots taken; tests use it to bound Git reads
@@ -96,6 +97,7 @@ func NewMonitor() (*Monitor, error) {
 		watcher:     watcher,
 		targets:     map[string]*targetState{},
 		watched:     map[string]int{},
+		fileChanges: map[string]map[string]time.Time{},
 		generations: map[string]uint64{},
 		pending:     map[string]fsnotify.Op{},
 	}
@@ -186,6 +188,7 @@ func (m *Monitor) Close() error {
 	}
 	m.targets = map[string]*targetState{}
 	m.watched = map[string]int{}
+	clear(m.fileChanges)
 	m.pending = map[string]fsnotify.Op{}
 	m.rescan = false
 	m.mu.Unlock()
@@ -236,6 +239,23 @@ func (m *Monitor) record(ev fsnotify.Event) {
 	defer m.mu.Unlock()
 	if m.closed {
 		return
+	}
+	dir, name := filepath.Dir(ev.Name), filepath.Base(ev.Name)
+	if ev.Op&(fsnotify.Create|fsnotify.Remove|fsnotify.Rename) != 0 {
+		delete(m.fileChanges[dir], name)
+	}
+	if (ev.Op == fsnotify.Chmod || ev.Op&(fsnotify.Write|fsnotify.Create) != 0) && m.watched[dir] > 0 {
+		if changedAt, ok := fileChangeTime(ev.Name); ok {
+			files := m.fileChanges[dir]
+			if files == nil {
+				files = make(map[string]time.Time)
+				m.fileChanges[dir] = files
+			}
+			if ev.Op == fsnotify.Chmod && files[name].Equal(changedAt) {
+				return
+			}
+			files[name] = changedAt
+		}
 	}
 	m.beginLocked()
 	m.pending[ev.Name] |= ev.Op
@@ -634,6 +654,7 @@ func (m *Monitor) removePathLocked(t *targetState, path string, errs map[string]
 		return
 	}
 	delete(m.watched, path)
+	delete(m.fileChanges, path)
 	err := m.watcher.Remove(path)
 	if err == nil || errors.Is(err, fs.ErrNotExist) || errors.Is(err, fsnotify.ErrNonExistentWatch) || errors.Is(err, fsnotify.ErrClosed) {
 		return
